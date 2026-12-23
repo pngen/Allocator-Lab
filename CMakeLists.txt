@@ -22,37 +22,47 @@ include(CMakePackageConfigHelpers)
 option(ALLOCATOR_LAB_BUILD_TESTS "Build the test suite" ON)
 option(ALLOCATOR_LAB_BUILD_BENCHMARKS "Build the benchmark suite" ON)
 option(ALLOCATOR_LAB_BUILD_EXAMPLES "Build the examples" ON)
+option(ALLOCATOR_LAB_ENABLE_CUDA "Use the CUDA toolkit when it is installed" ON)
+option(ALLOCATOR_LAB_WARNINGS_AS_ERRORS "Fail the build on a compiler warning" ${PROJECT_IS_TOP_LEVEL})
 
 # ---------------------------------------------------------------------------
-# Warnings: zero warnings is a hard requirement. /W4 /WX on MSVC.
+# Warnings: zero warnings is a hard requirement for the project itself.
 # ---------------------------------------------------------------------------
 if(MSVC)
-    add_compile_options(/W4 /WX /EHsc /utf-8)
+    add_compile_options(/W4 /EHsc /utf-8 $<$<BOOL:${ALLOCATOR_LAB_WARNINGS_AS_ERRORS}>:/WX>)
 else()
-    add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+    add_compile_options(-Wall -Wextra -Wpedantic $<$<BOOL:${ALLOCATOR_LAB_WARNINGS_AS_ERRORS}>:-Werror>)
 endif()
 
 # ---------------------------------------------------------------------------
 # Optional CUDA backend. We only link the CUDA runtime library; no .cu files
 # are compiled, so the CUDA language is not enabled here.
 # ---------------------------------------------------------------------------
-find_package(CUDAToolkit QUIET)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
 set(ALLOCATOR_LAB_HAS_CUDA OFF)
-if(CUDAToolkit_FOUND)
+if(ALLOCATOR_LAB_ENABLE_CUDA)
+    find_package(CUDAToolkit QUIET)
+endif()
+if(TARGET CUDA::cudart)
     set(ALLOCATOR_LAB_HAS_CUDA ON)
 endif()
 
-# Git revision for provenance.
-execute_process(COMMAND git rev-parse --short HEAD
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE ALLOCATOR_LAB_GIT_REVISION
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
+# Git revision for provenance, only of this repository and not of one around it.
+set(ALLOCATOR_LAB_GIT_REVISION "")
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
+    execute_process(COMMAND git rev-parse --short HEAD
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_VARIABLE ALLOCATOR_LAB_GIT_REVISION
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+endif()
 
 # ---------------------------------------------------------------------------
 # Library
 # ---------------------------------------------------------------------------
 set(ALLOCATOR_LAB_SOURCES
+    src/io.cpp
     src/workload.cpp
     src/trace.cpp
     src/experiment.cpp
@@ -68,21 +78,21 @@ target_include_directories(allocator_lab
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
-target_compile_definitions(allocator_lab
-    PUBLIC
-        ALLOCATOR_LAB_VERSION="1.0.0"
-        "ALLOCATOR_LAB_BUILD_CONFIG=\"$<CONFIG>\"")
+target_compile_features(allocator_lab PUBLIC cxx_std_20)
+target_link_libraries(allocator_lab PUBLIC Threads::Threads)
 
-if(ALLOCATOR_LAB_GIT_REVISION)
-    target_compile_definitions(allocator_lab PUBLIC
-        ALLOCATOR_LAB_GIT_REVISION="${ALLOCATOR_LAB_GIT_REVISION}")
-endif()
+# Facts about this build. They belong to the programs built here, not to those that use
+# the installed package.
+add_compile_definitions(
+    ALLOCATOR_LAB_VERSION="${PROJECT_VERSION}"
+    ALLOCATOR_LAB_BUILD_CONFIG="$<CONFIG>")
+target_compile_definitions(allocator_lab PRIVATE
+    ALLOCATOR_LAB_CMAKE_VERSION="${CMAKE_VERSION}"
+    ALLOCATOR_LAB_GIT_REVISION="${ALLOCATOR_LAB_GIT_REVISION}")
 
 if(ALLOCATOR_LAB_HAS_CUDA)
     target_compile_definitions(allocator_lab PUBLIC ALLOCATOR_LAB_HAS_CUDA=1)
-    target_include_directories(allocator_lab PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
-    target_link_directories(allocator_lab PUBLIC ${CUDAToolkit_LIBRARY_DIR})
-    target_link_libraries(allocator_lab PUBLIC cudart)
+    target_link_libraries(allocator_lab PUBLIC CUDA::cudart)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -107,7 +117,10 @@ if(ALLOCATOR_LAB_BUILD_TESTS)
         tests/concurrency_tests.cpp
         tests/trace_tests.cpp
         tests/adversarial_tests.cpp
-        tests/shared_memory_proof.cpp)
+        tests/shared_memory_proof.cpp
+        tests/regression_tests.cpp)
+    add_dependencies(allocator-lab-tests allocator-lab)
+    target_compile_definitions(allocator-lab-tests PRIVATE ALLOCATOR_LAB_TEST_CLI="$<TARGET_FILE:allocator-lab>")
     target_link_libraries(allocator-lab-tests PRIVATE allocator_lab)
     target_include_directories(allocator-lab-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     if(ALLOCATOR_LAB_HAS_CUDA)

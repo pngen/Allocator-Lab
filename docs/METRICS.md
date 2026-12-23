@@ -16,15 +16,15 @@ live allocation count, live bytes, peak live allocations, peak live bytes, reser
 
 ## Accounting
 
-total requested bytes, total granted bytes, internal waste, alignment waste, allocator metadata overhead (where measurable), reused bytes, fresh bytes, released bytes, stranded bytes.
+total requested bytes, total granted bytes, internal waste, alignment waste, reused bytes, fresh bytes, released bytes.
 
 ## Fragmentation
 
-internal fragmentation, external fragmentation (1 - largest_free_span / free_bytes), largest free span, free-span count, mean free-span size, free bytes, reserved-vs-live ratio, committed-vs-live ratio, size-class waste, alignment waste. When a backend exposes no free-span topology, the external metric is labeled unsupported.
+internal fragmentation, external fragmentation (1 - largest_free_span / free_bytes), largest free span, free-span count, free bytes, reserved-vs-live ratio, committed-vs-live ratio, alignment waste. When a backend exposes no free-span topology, the external metric is labeled unsupported.
 
 ## Reuse
 
-pool hit rate, fresh allocation rate, reuse count, reuse bytes, same-size reuse, cross-size-class reuse, average reuse distance, reuse lifetime, trim recovery, backing retained after workload completion.
+pool hit rate, fresh allocation rate, reuse count, reuse bytes, same-size reuse, trim recovery, backing retained after workload completion.
 
 ## Tail latency
 

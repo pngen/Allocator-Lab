@@ -8,11 +8,30 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 
+#include "io.hpp"
+
 namespace allocator_lab {
+namespace {
+
+// Text for machines and people alike: numbers never follow the locale of the program.
+struct Text : std::ostringstream {
+    Text() { imbue(std::locale::classic()); precision(10); }
+};
+
+std::string json_text(const std::string& s) { std::string out; detail::append_json(out, s); return out; }
+
+std::string csv_text(const std::string& s) {
+    if (s.find_first_of(",\"\r\n") == std::string::npos) return s;
+    std::string out = "\"";
+    for (char c : s) { if (c == '"') out += '"'; out += c; }
+    return out + '"';
+}
+
+} // namespace
 
 ComparisonReport build_comparison(const std::vector<ExperimentResult>& results) {
     ComparisonReport report;
@@ -37,41 +56,58 @@ ComparisonReport build_comparison(const std::vector<ExperimentResult>& results) 
         e.reuse_rate = r.reuse.reuse_rate();
         e.retained_bytes = r.reuse.backing_retained_after_workload;
         e.trim_recovery = r.reuse.trim_recovery_bytes;
+        e.growth_events = r.growth_events;
         report.entries.push_back(e);
     }
     return report;
 }
 
-void apply_weighted_score(ComparisonReport& report) {
-    if (report.weights.empty()) { report.has_weighted_score = false; return; }
-    report.has_weighted_score = true;
-    auto dim = [&](const char* name) -> double {
-        for (const auto& w : report.weights) if (w.name == name) return w.weight;
-        return 0.0;
-    };
-    auto norm = [](double v) { return std::isnan(v) || std::isinf(v) ? 0.0 : v; };
-    for (auto& e : report.entries) {
-        double score = 0.0;
-        double w = norm(dim("throughput")); if (w > 0) score += w * e.ops_per_sec;
-        w = norm(dim("p99"));        if (w > 0) score += w * (e.alloc_p99 > 0 ? 1.0 / e.alloc_p99 : 0.0);
-        w = norm(dim("latency"));    if (w > 0) score += w * (e.alloc_mean_ns > 0 ? 1.0 / e.alloc_mean_ns : 0.0);
-        w = norm(dim("memory_overhead")); if (w > 0) score += w * (e.peak_reserved > 0 ? 1.0 / e.peak_reserved : 0.0);
-        w = norm(dim("fragmentation")); if (w > 0) score += w * (1.0 - std::min(1.0, e.external_fragmentation));
-        w = norm(dim("failure_resilience")); if (w > 0) score += w * e.success_rate;
-        e.weighted_score = score;
+Error check_weights(const std::vector<WeightDimension>& weights) {
+    static constexpr const char* known[] = { "throughput", "p99", "latency", "memory_overhead", "fragmentation", "failure_resilience" };
+    for (const auto& w : weights) {
+        if (std::none_of(std::begin(known), std::end(known), [&](const char* k) { return w.name == k; }))
+            return make_error(ErrorCode::invalid_argument, "unknown weight '" + w.name + "'");
+        if (!std::isfinite(w.weight) || w.weight < 0.0) return make_error(ErrorCode::invalid_argument, "the weight of '" + w.name + "' must be a number of at least 0");
     }
-    // Normalize scores to [0,1] by best in set (higher better).
-    double best = 0.0;
-    for (const auto& e : report.entries) best = std::max(best, e.weighted_score);
-    if (best > 0) for (auto& e : report.entries) e.weighted_score /= best;
+    return Error{};
+}
+
+void apply_weighted_score(ComparisonReport& report) {
+    double sum = 0.0;
+    if (check_weights(report.weights).ok()) for (const auto& w : report.weights) sum += w.weight;
+    report.has_weighted_score = sum > 0.0;
+    for (auto& e : report.entries) { e.weighted_score = 0.0; e.has_weighted_score = report.has_weighted_score; }
+    if (!report.has_weighted_score) return;
+    // Each dimension is brought to [0,1] by the best entry first, so that a weight means
+    // the same whatever the unit is. An entry without a measurement gets 0.
+    const auto add = [&](const char* name, bool higher_is_better, auto&& value) {
+        double weight = 0.0, best = 0.0;
+        for (const auto& w : report.weights) if (w.name == name) weight += w.weight;
+        if (weight == 0.0) return;
+        for (const auto& e : report.entries) {
+            const double v = value(e);
+            if (v > 0.0 && (best == 0.0 || (higher_is_better ? v > best : v < best))) best = v;
+        }
+        if (best == 0.0) return;
+        for (auto& e : report.entries) {
+            const double v = value(e);
+            if (v > 0.0) e.weighted_score += weight / sum * (higher_is_better ? v / best : best / v);
+        }
+    };
+    add("throughput", true, [](const ComparisonEntry& e) { return e.ops_per_sec; });
+    add("p99", false, [](const ComparisonEntry& e) { return e.alloc_p99; });
+    add("latency", false, [](const ComparisonEntry& e) { return e.alloc_mean_ns; });
+    add("memory_overhead", false, [](const ComparisonEntry& e) { return static_cast<double>(e.peak_reserved); });
+    add("fragmentation", true, [](const ComparisonEntry& e) { return 1.0 - std::clamp(e.external_fragmentation, 0.0, 1.0); });
+    add("failure_resilience", true, [](const ComparisonEntry& e) { return e.success_rate; });
 }
 
 std::string report_to_text(const ComparisonReport& report) {
-    std::ostringstream os;
+    Text os;
     os << "Comparison Report\n";
     if (!report.workload_desc.empty()) os << "Workload: " << report.workload_desc << "\n";
     os << std::left << std::setw(16) << "allocator"
-       << std::setw(12) << "ops/s"
+       << ' ' << std::setw(12) << "ops/s"
        << std::setw(10) << "mean_ns"
        << std::setw(9)  << "p95"
        << std::setw(9)  << "p99"
@@ -84,7 +120,7 @@ std::string report_to_text(const ComparisonReport& report) {
     os << "\n";
     for (const auto& e : report.entries) {
         os << std::left << std::setw(16) << e.name
-           << std::setw(12) << std::fixed << std::setprecision(1) << e.ops_per_sec
+           << ' ' << std::setw(12) << std::fixed << std::setprecision(1) << e.ops_per_sec
            << std::setw(10) << std::setprecision(1) << e.alloc_mean_ns
            << std::setw(9)  << e.alloc_p95
            << std::setw(9)  << e.alloc_p99
@@ -101,13 +137,13 @@ std::string report_to_text(const ComparisonReport& report) {
 }
 
 std::string report_to_json(const ComparisonReport& report) {
-    std::ostringstream os;
-    os << "{\n  \"workload\": \"" << report.workload_desc << "\",\n";
+    Text os;
+    os << "{\n  \"workload\": " << json_text(report.workload_desc) << ",\n";
     os << "  \"weighted_score\": " << (report.has_weighted_score ? "true" : "false") << ",\n";
     os << "  \"entries\": [\n";
     for (std::size_t i = 0; i < report.entries.size(); ++i) {
         const auto& e = report.entries[i];
-        os << "    { \"allocator\": \"" << e.name << "\", \"ops_per_sec\": " << e.ops_per_sec
+        os << "    { \"allocator\": " << json_text(e.name) << ", \"ops_per_sec\": " << e.ops_per_sec
            << ", \"alloc_mean_ns\": " << e.alloc_mean_ns << ", \"alloc_p95\": " << e.alloc_p95
            << ", \"alloc_p99\": " << e.alloc_p99 << ", \"free_mean_ns\": " << e.free_mean_ns
            << ", \"realloc_mean_ns\": " << e.realloc_mean_ns
@@ -120,7 +156,9 @@ std::string report_to_json(const ComparisonReport& report) {
            << ", \"reuse_rate\": " << e.reuse_rate
            << ", \"retained_bytes\": " << e.retained_bytes
            << ", \"growth_events\": " << e.growth_events
-           << ", \"trim_recovery\": " << e.trim_recovery << " }";
+           << ", \"trim_recovery\": " << e.trim_recovery;
+        if (e.has_weighted_score) os << ", \"score\": " << e.weighted_score;
+        os << " }";
         if (i + 1 < report.entries.size()) os << ",";
         os << "\n";
     }
@@ -129,23 +167,27 @@ std::string report_to_json(const ComparisonReport& report) {
 }
 
 std::string report_to_csv(const ComparisonReport& report) {
-    std::ostringstream os;
-    os << "allocator,kind,ops_per_sec,alloc_mean_ns,alloc_p95,alloc_p99,free_mean_ns,realloc_mean_ns,success_rate,peak_live_bytes,peak_reserved,internal_waste,external_fragmentation,reuse_rate,retained_bytes,trim_recovery\n";
+    Text os;
+    os << "allocator,kind,ops_per_sec,alloc_mean_ns,alloc_p95,alloc_p99,free_mean_ns,realloc_mean_ns,success_rate,peak_live_bytes,peak_reserved,internal_waste,external_fragmentation,reuse_rate,retained_bytes,trim_recovery,growth_events" << (report.has_weighted_score ? ",score\n" : "\n");
     for (const auto& e : report.entries) {
-        os << e.name << "," << static_cast<int>(e.kind) << "," << e.ops_per_sec
+        os << csv_text(e.name) << "," << static_cast<int>(e.kind) << "," << e.ops_per_sec
            << "," << e.alloc_mean_ns << "," << e.alloc_p95 << "," << e.alloc_p99
            << "," << e.free_mean_ns << "," << e.realloc_mean_ns << "," << e.success_rate
            << "," << e.peak_live_bytes << "," << e.peak_reserved << "," << e.internal_waste
            << "," << e.external_fragmentation << "," << e.reuse_rate << "," << e.retained_bytes
-           << "," << e.trim_recovery << "\n";
+           << "," << e.trim_recovery << "," << e.growth_events;
+        if (report.has_weighted_score) os << "," << e.weighted_score;
+        os << "\n";
     }
     return os.str();
 }
 
 std::string result_to_text(const ExperimentResult& r) {
-    std::ostringstream os;
+    Text os;
     os << "Allocator: " << r.allocator_name << " (id " << r.allocator_id << ")\n";
-    os << "  ops=" << r.operations << " success=" << r.success_count << " failure=" << r.failure_count << " seed=" << r.seed << "\n";
+    os << "  ops=" << r.operations << " success=" << r.success_count << " failure=" << r.failure_count << " skipped=" << r.skipped_count << " seed=" << r.seed << "\n";
+    if (!r.error.ok()) os << "  not completed: " << r.error.message << "\n";
+    if (r.payload_errors != 0) os << "  damaged payloads: " << r.payload_errors << "\n";
     os << "  alloc latency ns: mean=" << r.alloc_latency.mean << " p50=" << r.alloc_latency.p50 << " p90=" << r.alloc_latency.p90 << " p95=" << r.alloc_latency.p95 << " p99=" << r.alloc_latency.p99 << " max=" << r.alloc_latency.max << "\n";
     os << "  free  latency ns: mean=" << r.free_latency.mean << " p95=" << r.free_latency.p95 << " p99=" << r.free_latency.p99 << "\n";
     os << "  realloc latency ns: mean=" << r.realloc_latency.mean << " p95=" << r.realloc_latency.p95 << " p99=" << r.realloc_latency.p99 << "\n";
@@ -158,9 +200,10 @@ std::string result_to_text(const ExperimentResult& r) {
 }
 
 std::string result_to_json(const ExperimentResult& r) {
-    std::ostringstream os;
-    os << "{ \"allocator\": \"" << r.allocator_name << "\", \"ops\": " << r.operations
+    Text os;
+    os << "{ \"allocator\": " << json_text(r.allocator_name) << ", \"error\": " << json_text(r.error.message) << ", \"ops\": " << r.operations
        << ", \"success\": " << r.success_count << ", \"failure\": " << r.failure_count
+       << ", \"skipped\": " << r.skipped_count << ", \"payload_errors\": " << r.payload_errors
        << ", \"alloc_mean_ns\": " << r.alloc_latency.mean << ", \"alloc_p99\": " << r.alloc_latency.p99
        << ", \"free_mean_ns\": " << r.free_latency.mean << ", \"realloc_mean_ns\": " << r.realloc_latency.mean
        << ", \"ops_per_sec\": " << r.throughput.ops_per_sec()
@@ -176,8 +219,8 @@ std::string result_to_csv_header() {
 }
 
 std::string result_to_csv_row(const ExperimentResult& r) {
-    std::ostringstream os;
-    os << r.allocator_name << "," << r.operations << "," << r.success_count << "," << r.failure_count
+    Text os;
+    os << csv_text(r.allocator_name) << "," << r.operations << "," << r.success_count << "," << r.failure_count
        << "," << r.throughput.ops_per_sec() << "," << r.alloc_latency.mean << "," << r.alloc_latency.p95
        << "," << r.alloc_latency.p99 << "," << r.free_latency.mean << "," << r.realloc_latency.mean
        << "," << r.live.peak_live_bytes << "," << r.live.peak_reserved << "," << r.accounting.internal_waste
@@ -187,22 +230,26 @@ std::string result_to_csv_row(const ExperimentResult& r) {
 }
 
 std::string explain_comparison(const std::vector<ExperimentResult>& results, const std::string& workload_desc) {
-    std::ostringstream os;
+    Text os;
     os << "Explanation (measured facts + heuristic interpretation)\n";
     os << "Workload: " << workload_desc << "\n\n";
     if (results.empty()) { os << "No results.\n"; return os.str(); }
-    const ExperimentResult* best_throughput = nullptr;
-    const ExperimentResult* best_p99 = nullptr;
-    const ExperimentResult* lowest_mem = nullptr;
-    for (const auto& r : results) {
-        if (!best_throughput || r.throughput.ops_per_sec() > best_throughput->throughput.ops_per_sec()) best_throughput = &r;
-        if (!best_p99 || r.alloc_latency.p99 < best_p99->alloc_latency.p99) best_p99 = &r;
-        if (!lowest_mem || r.live.peak_reserved < lowest_mem->live.peak_reserved) lowest_mem = &r;
-    }
     os << "Measured facts (correlation, not causal claims):\n";
-    os << "  highest throughput: " << best_throughput->allocator_name << " (" << best_throughput->throughput.ops_per_sec() << " ops/s)\n";
-    os << "  best p99 alloc latency: " << best_p99->allocator_name << " (" << best_p99->alloc_latency.p99 << " ns)\n";
-    os << "  lowest peak reserved: " << lowest_mem->allocator_name << " (" << lowest_mem->live.peak_reserved << " bytes)\n\n";
+    // A strategy that measured nothing is not the best one.
+    const auto fact = [&](const char* what, bool highest, const char* unit, auto&& value) {
+        const ExperimentResult* best = nullptr;
+        for (const auto& r : results) {
+            const double v = value(r);
+            if (v > 0.0 && (!best || (highest ? v > value(*best) : v < value(*best)))) best = &r;
+        }
+        os << "  " << what << ": ";
+        if (best) os << best->allocator_name << " (" << value(*best) << " " << unit << ")\n";
+        else os << "not measured\n";
+    };
+    fact("highest throughput", true, "ops/s", [](const ExperimentResult& r) { return r.throughput.ops_per_sec(); });
+    fact("best p99 alloc latency", false, "ns", [](const ExperimentResult& r) { return r.alloc_latency.p99; });
+    fact("lowest peak reserved", false, "bytes", [](const ExperimentResult& r) { return static_cast<double>(r.live.peak_reserved); });
+    os << "\n";
     os << "Heuristic interpretation (not universal, workload-dependent):\n";
     for (const auto& r : results) {
         os << "  - " << r.allocator_name << ": ";
@@ -210,7 +257,7 @@ std::string explain_comparison(const std::vector<ExperimentResult>& results, con
         if (r.reuse.backing_retained_after_workload > r.live.peak_live_bytes) os << "retains backing after workload; ";
         if (r.capabilities.allows_per_object_free == false) os << "no per-object free (arena-like semantics); ";
         if (r.fragmentation.external_fragmentation > 0.5) os << "high external fragmentation; ";
-        if (!r.capabilities.supports_free) os << "free unsupported; ";
+        if (r.failure_count > 0) os << r.failure_count << " operations failed; ";
         os << "\n";
     }
     os << "\nSemantic caveats: arena/bump allocators do not free individual objects; pools retain backing; CUDA/pinned backends have host-side setup cost. Compare only within the same memory domain and policy set.\n";
@@ -218,10 +265,7 @@ std::string explain_comparison(const std::vector<ExperimentResult>& results, con
 }
 
 Error write_text_file(const std::filesystem::path& path, const std::string& content) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) return make_error(ErrorCode::operation_failed, "cannot open output file: " + path.string());
-    f.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return f ? Error{} : make_error(ErrorCode::operation_failed, "cannot write output file");
+    return detail::write_file(path, content);
 }
 
 } // namespace allocator_lab

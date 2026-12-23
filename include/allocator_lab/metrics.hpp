@@ -10,9 +10,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <numeric>
+#include <new>
 #include <string>
 #include <vector>
+
+#include "allocator_lab/types.hpp"
 
 namespace allocator_lab {
 
@@ -20,7 +22,8 @@ namespace allocator_lab {
 ///
 /// When raw samples were collected, percentiles are exact (from the sorted
 /// sample set). Otherwise they are estimated from a bounded log2 histogram so
-/// samples can never grow unbounded.
+/// samples can never grow unbounded. An estimate is the upper end of its bucket and
+/// never lies outside [min, max].
 struct LatencySummary {
     std::uint64_t n = 0;
     double mean = 0.0;
@@ -46,10 +49,11 @@ public:
         sum_ += static_cast<double>(ns);
         if (ns < min_) min_ = ns;
         if (ns > max_) max_ = ns;
-        // log2 bucketing
-        std::uint8_t bucket = bucket_for(ns);
-        ++hist_[bucket];
-        if (raw_.size() < max_raw_samples_) raw_.push_back(ns);
+        ++hist_[bucket_for(ns)];
+        if (raw_.size() < max_raw_samples_) {
+            // Without memory for more raw samples the histogram goes on alone.
+            try { raw_.push_back(ns); } catch (const std::bad_alloc&) { max_raw_samples_ = raw_.size(); }
+        }
     }
 
     LatencySummary summary() const {
@@ -59,11 +63,13 @@ public:
         s.mean = sum_ / static_cast<double>(n_);
         s.min = static_cast<double>(min_);
         s.max = static_cast<double>(max_);
-        s.p50 = percentile(0.50);
-        s.p90 = percentile(0.90);
-        s.p95 = percentile(0.95);
-        s.p99 = percentile(0.99);
-        s.p999 = percentile(0.999);
+        std::vector<std::uint64_t> sorted;
+        if (raw_.size() == n_) { sorted = raw_; std::sort(sorted.begin(), sorted.end()); }
+        s.p50 = percentile(sorted, 0.50);
+        s.p90 = percentile(sorted, 0.90);
+        s.p95 = percentile(sorted, 0.95);
+        s.p99 = percentile(sorted, 0.99);
+        s.p999 = percentile(sorted, 0.999);
         return s;
     }
 
@@ -75,9 +81,9 @@ public:
         sum_ += other.sum_;
         min_ = std::min(min_, other.min_);
         max_ = std::max(max_, other.max_);
-        raw_.reserve(raw_.size() + other.raw_.size());
-        raw_.insert(raw_.end(), other.raw_.begin(), other.raw_.end());
-        if (raw_.size() > max_raw_samples_) raw_.resize(max_raw_samples_);
+        const std::uint64_t room = max_raw_samples_ > raw_.size() ? max_raw_samples_ - raw_.size() : 0;
+        const std::uint64_t taken = std::min<std::uint64_t>(room, other.raw_.size());
+        raw_.insert(raw_.end(), other.raw_.begin(), other.raw_.begin() + static_cast<std::ptrdiff_t>(taken));
         for (std::size_t i = 0; i < 64; ++i) hist_[i] += other.hist_[i];
     }
 
@@ -88,12 +94,8 @@ private:
         return b;
     }
 
-    double percentile(double p) const {
-        if (raw_.size() >= n_ && !raw_.empty()) {
-            std::vector<std::uint64_t> sorted = raw_;
-            std::sort(sorted.begin(), sorted.end());
-            return sample_at(sorted, p);
-        }
+    double percentile(const std::vector<std::uint64_t>& sorted, double p) const {
+        if (!sorted.empty()) return sample_at(sorted, p);
         // histogram estimate
         std::uint64_t target = static_cast<std::uint64_t>(
             std::ceil(p * static_cast<double>(n_)));
@@ -101,13 +103,12 @@ private:
         std::uint64_t cum = 0;
         for (std::size_t b = 0; b < 64; ++b) {
             cum += hist_[b];
-            if (cum >= target) return static_cast<double>(std::uint64_t{1} << b);
+            if (cum >= target) return static_cast<double>(std::clamp(std::uint64_t{1} << b, min_, max_));
         }
         return static_cast<double>(max_);
     }
 
     static double sample_at(const std::vector<std::uint64_t>& sorted, double p) {
-        if (sorted.empty()) return 0.0;
         double idx = p * static_cast<double>(sorted.size() - 1);
         std::size_t lo = static_cast<std::size_t>(idx);
         std::size_t hi = std::min(lo + 1, sorted.size() - 1);
@@ -120,13 +121,12 @@ private:
     double sum_ = 0.0;
     std::uint64_t min_ = UINT64_MAX;
     std::uint64_t max_ = 0;
-    std::uint64_t raw_only_ = 0;
     std::uint64_t hist_[64] = {};
     std::vector<std::uint64_t> raw_;
     std::uint64_t max_raw_samples_;
 };
 
-/// Throughput counters, measured in completed operations / bytes.
+/// Throughput counters: operations that succeeded outside the warm-up, and their bytes.
 struct ThroughputSummary {
     std::uint64_t allocations = 0;
     std::uint64_t frees = 0;
@@ -148,6 +148,9 @@ struct ThroughputSummary {
     double bytes_per_sec_alloc() const {
         return elapsed_seconds > 0 ? static_cast<double>(bytes_allocated) / elapsed_seconds : 0.0;
     }
+    double bytes_per_sec_freed() const {
+        return elapsed_seconds > 0 ? static_cast<double>(bytes_freed) / elapsed_seconds : 0.0;
+    }
 };
 
 /// Accounting counters tracking requested/granted/reused bytes.
@@ -156,10 +159,10 @@ struct AccountingCounters {
     std::uint64_t total_granted_bytes = 0;     // sum of granted sizes
     std::uint64_t internal_waste = 0;          // granted - requested
     std::uint64_t alignment_waste = 0;         // padding to satisfy alignment
-    std::uint64_t metadata_bytes = 0;          // allocator metadata, if measurable
-    std::uint64_t reused_bytes = 0;            // bytes served from reused backing
-    std::uint64_t fresh_bytes = 0;             // bytes served from fresh backing
-    std::uint64_t released_bytes = 0;          // bytes returned to OS
+    std::uint64_t metadata_bytes = 0;          // reserved for strategies that measure it; the built-in ones do not
+    std::uint64_t reused_bytes = 0;            // bytes served from backing that was handed out before
+    std::uint64_t fresh_bytes = 0;             // bytes served from backing used for the first time
+    std::uint64_t released_bytes = 0;          // bytes returned to the OS while running (trim)
 };
 
 /// Fragmentation metrics. Metrics that a backend cannot observe are left at the
@@ -191,6 +194,9 @@ struct FragmentationMetrics {
 };
 
 /// Reuse / pool behavior metrics.
+/// cross_class_reuse, average_reuse_distance and reuse_lifetime_seconds are for strategies
+/// that measure them; the built-in ones leave them 0. A strategy that cannot tell reused
+/// from fresh backing leaves all of them 0.
 struct ReuseMetrics {
     std::uint64_t pool_hits = 0;
     std::uint64_t fresh_allocations = 0;

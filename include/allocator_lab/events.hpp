@@ -6,12 +6,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Summon Software Labs
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "allocator_lab/types.hpp"
@@ -82,6 +82,10 @@ struct Event {
 /// Events are recorded under an internal lock but the optional sink callback is
 /// invoked AFTER the lock is released, so no user callback ever runs while an
 /// internal lab lock is held (self-deadlock and reentrancy audit requirement).
+///
+/// The runner writes to the log given in ExperimentConfig::events: start and end of an
+/// experiment, every failed operation, damaged payloads and fragmentation at snapshots.
+/// The full log drops new events and counts them.
 class EventLog {
 public:
     explicit EventLog(std::uint64_t capacity = 1ull << 20)
@@ -90,24 +94,22 @@ public:
     void emit(EventType type, std::uint64_t step = 0, WorkerId worker = 0,
               std::string message = {}) {
         Event ev;
-        ev.id = next_id_.fetch_add(1, std::memory_order_relaxed) + 1;
         ev.type = type;
         ev.step = step;
         ev.worker = worker;
         ev.timestamp = std::chrono::steady_clock::now();
         ev.message = std::move(message);
+        Sink sink;
         {
             std::lock_guard lock(mutex_);
-            if (events_.size() < capacity_) events_.push_back(std::move(ev));
-            else { dropped_++; }
+            // Numbered under the lock: the log is in the order of the ids.
+            ev.id = ++last_id_;
+            if (events_.size() < capacity_) events_.push_back(ev);
+            else ++dropped_;
+            sink = sink_;
         }
         // Invoke sink outside the lock.
-        Sink sink_copy;
-        {
-            std::lock_guard lock(mutex_);
-            sink_copy = sink_;
-        }
-        if (sink_copy) sink_copy(ev);
+        if (sink) sink(ev);
     }
 
     using Sink = std::function<void(const Event&)>;
@@ -138,8 +140,8 @@ public:
 
 private:
     std::uint64_t capacity_;
-    std::atomic<std::uint64_t> next_id_{0};
     mutable std::mutex mutex_;
+    EventId last_id_ = 0;
     std::vector<Event> events_;
     std::uint64_t dropped_ = 0;
     Sink sink_;

@@ -31,7 +31,8 @@ public:
 
     /// Uniform in [lo, hi] inclusive. Precondition: lo <= hi.
     std::uint64_t next_in(std::uint64_t lo, std::uint64_t hi) noexcept {
-        return lo + next(hi - lo + 1);
+        const std::uint64_t span = hi - lo + 1;   // 0 when every value is allowed
+        return span == 0 ? next() : lo + next(span);
     }
 
     /// Uniform double in [0,1).

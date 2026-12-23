@@ -6,10 +6,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Summon Software Labs
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "allocator_lab/allocator.hpp"
@@ -21,17 +22,18 @@ namespace allocator_lab {
 /// Thread-safe registry mapping a stable AllocatorId to a strategy instance.
 ///
 /// Reads (lookup/iterate) take a shared lock; registration/take takes a unique
-/// lock. No user callbacks are invoked while a lock is held.
+/// lock. No user callbacks are invoked and no strategy is destroyed while a lock is
+/// held. Ids are listed in ascending order.
 class AllocatorRegistry {
 public:
     AllocatorRegistry() = default;
     AllocatorRegistry(const AllocatorRegistry&) = delete;
     AllocatorRegistry& operator=(const AllocatorRegistry&) = delete;
 
-    /// Register a strategy under a fresh id. Returns the assigned id, or 0 on
-    /// allocation failure (which cannot normally occur given the registry only
-    /// stores the strategy).
+    /// Register a strategy under its own id, or a fresh one when it has none. Returns
+    /// the id, or 0 when there is no strategy or its id is taken.
     AllocatorId register_allocator(std::unique_ptr<AllocatorStrategy> strategy) {
+        if (!strategy) return 0;
         std::unique_lock lock(mutex_);
         AllocatorId id = strategy->id();
         if (id == 0) {
@@ -52,6 +54,7 @@ public:
     Error register_allocator_at(std::unique_ptr<AllocatorStrategy> strategy, AllocatorId requested_id) {
         if (requested_id == 0)
             return make_error(ErrorCode::invalid_argument, "allocator id 0 is reserved");
+        if (!strategy) return make_error(ErrorCode::invalid_argument, "no strategy given");
         std::unique_lock lock(mutex_);
         if (id_to_strategy_.count(requested_id) != 0)
             return make_error(ErrorCode::already_live, "allocator id already registered");
@@ -60,17 +63,27 @@ public:
         return Error{};
     }
 
-    /// Look up a strategy by id. Returns nullptr if not registered.
-    AllocatorStrategy* find(AllocatorId id) const {
+    /// Look up a strategy by id. Returns nullptr if not registered. The pointer is valid
+    /// until the strategy is unregistered; share() keeps the strategy alive.
+    AllocatorStrategy* find(AllocatorId id) const { return share(id).get(); }
+
+    std::shared_ptr<AllocatorStrategy> share(AllocatorId id) const {
         std::shared_lock lock(mutex_);
         auto it = id_to_strategy_.find(id);
-        return it == id_to_strategy_.end() ? nullptr : it->second.get();
+        return it == id_to_strategy_.end() ? nullptr : it->second;
     }
 
-    /// Remove and destroy a strategy. Returns false if not present.
+    /// Remove a strategy; it is destroyed once nobody shares it. Returns false if not
+    /// present.
     bool unregister(AllocatorId id) {
+        std::shared_ptr<AllocatorStrategy> gone;
         std::unique_lock lock(mutex_);
-        return id_to_strategy_.erase(id) != 0;
+        auto it = id_to_strategy_.find(id);
+        if (it == id_to_strategy_.end()) return false;
+        gone = std::move(it->second);
+        id_to_strategy_.erase(it);
+        lock.unlock();
+        return true;
     }
 
     bool contains(AllocatorId id) const {
@@ -91,27 +104,30 @@ public:
         return out;
     }
 
-    /// Iterate all strategies. The callback is invoked WITHOUT the lock held.
+    /// Iterate all strategies. The callback is invoked WITHOUT the lock held; a strategy
+    /// that is unregistered meanwhile lives until the iteration ends.
     template <typename F>
     void for_each(F&& f) const {
-        std::vector<AllocatorStrategy*> snapshot;
+        std::vector<std::shared_ptr<AllocatorStrategy>> snapshot;
         {
             std::shared_lock lock(mutex_);
             snapshot.reserve(id_to_strategy_.size());
-            for (const auto& kv : id_to_strategy_) snapshot.push_back(kv.second.get());
+            for (const auto& kv : id_to_strategy_) snapshot.push_back(kv.second);
         }
-        for (auto* s : snapshot) f(*s);
+        for (const auto& s : snapshot) f(*s);
     }
 
-    /// Destroy every registered strategy and clear the registry.
+    /// Remove every strategy.
     void clear() {
+        decltype(id_to_strategy_) gone;
         std::unique_lock lock(mutex_);
-        id_to_strategy_.clear();
+        gone.swap(id_to_strategy_);
+        lock.unlock();
     }
 
 private:
     mutable std::shared_mutex mutex_;
-    std::unordered_map<AllocatorId, std::unique_ptr<AllocatorStrategy>> id_to_strategy_;
+    std::map<AllocatorId, std::shared_ptr<AllocatorStrategy>> id_to_strategy_;
     IdGenerator ids_;
 };
 

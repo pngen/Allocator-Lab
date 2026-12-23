@@ -21,6 +21,9 @@ namespace allocator_lab {
 /// structure. When a backend cannot observe this structure, pass
 /// external_observable = false so the report marks it unsupported instead of
 /// emitting a fabricated number.
+///
+/// Internal fragmentation is waste inside granted blocks: 1 - requested / granted. Memory
+/// that is reserved and not live is not part of it; see reserved_over_live_ratio().
 inline FragmentationMetrics make_fragmentation(
     std::uint64_t free_bytes,
     std::uint64_t largest_free_span,
@@ -28,7 +31,9 @@ inline FragmentationMetrics make_fragmentation(
     bool external_observable,
     std::uint64_t live_bytes = 0,
     std::uint64_t reserved_bytes = 0,
-    std::uint64_t committed_bytes = 0) {
+    std::uint64_t committed_bytes = 0,
+    std::uint64_t requested_bytes = 0,
+    std::uint64_t granted_bytes = 0) {
 
     FragmentationMetrics m;
     m.free_bytes = free_bytes;
@@ -43,10 +48,9 @@ inline FragmentationMetrics make_fragmentation(
             1.0 - (static_cast<double>(largest_free_span) / static_cast<double>(free_bytes));
         if (m.external_fragmentation < 0.0) m.external_fragmentation = 0.0;
     }
-    m.internal_fragmentation =
-        (reserved_bytes > 0)
-            ? 1.0 - (static_cast<double>(live_bytes) / static_cast<double>(reserved_bytes))
-            : 0.0;
+    m.internal_observable = granted_bytes > 0;
+    if (granted_bytes > requested_bytes)
+        m.internal_fragmentation = 1.0 - static_cast<double>(requested_bytes) / static_cast<double>(granted_bytes);
     return m;
 }
 

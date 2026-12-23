@@ -101,13 +101,17 @@ public:
     virtual Error prewarm() { return make_error(ErrorCode::not_supported, "prewarm not supported"); }
     virtual Error purge() { return make_error(ErrorCode::not_supported, "purge not supported"); }
 
+    /// Wait until the operations answered so far have taken place. Strategies that only
+    /// submit work override it; for all others the answer is the completion.
+    virtual Error sync() { return Error{}; }
+
     /// Snapshot strategy statistics (accounting, fragmentation, reuse, live).
     virtual AllocatorStatistics statistics() const = 0;
 
     /// Guaranteed cleanup of owned backing (CUDA, pinned, shared, mapped, pool
-    /// backing). After a controlled run the lab checks that owned resources
-    /// return to a documented baseline. This is called by the runner at the end
-    /// of an experiment.
+    /// backing): afterwards nothing is live and nothing is reserved. The built-in
+    /// strategies do the same when they are destroyed. The runner does not call it, so
+    /// the state after an experiment can be looked at.
     virtual void shutdown() noexcept = 0;
 };
 

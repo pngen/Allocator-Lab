@@ -7,6 +7,8 @@
 # Copyright 2026 Summon Software Labs
 
 include(CMakeFindDependencyMacro)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_dependency(Threads)
 if(@ALLOCATOR_LAB_HAS_CUDA@)
     find_dependency(CUDAToolkit)
 endif()

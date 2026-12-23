@@ -26,7 +26,9 @@ namespace allocator_lab {
 
 /// Register every built-in allocator into a registry. Strategies that require
 /// an unavailable backend (e.g. CUDA) are still registered but report the
-/// backend as unavailable via their capabilities. Returns the number registered.
+/// backend as unavailable via their capabilities. SharedAllocator and MappedAllocator
+/// are not among them: they need the name of an object and the path of a file, which only
+/// the caller can give. Returns the number registered.
 inline std::size_t register_builtin_allocators(AllocatorRegistry& registry) {
     std::size_t n = 0;
     n += registry.register_allocator(std::make_unique<SystemAllocator>()) != 0;

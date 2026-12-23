@@ -7,251 +7,465 @@
 #include "allocator_lab/experiment.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+
+#include "allocator_lab/config.hpp"
+#include "allocator_lab/identity.hpp"
 
 namespace allocator_lab {
 namespace {
 
-using clock_t = std::chrono::steady_clock;
-using ns = std::chrono::nanoseconds;
+using Counter = std::atomic<std::uint64_t>;
+constexpr std::size_t kMaxSnapshots = 65536;
 
-static std::uint64_t now_ns() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<ns>(clock_t::now().time_since_epoch()).count());
+std::uint64_t now_ns() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-static void write_pattern(void* p, std::size_t size, std::uint64_t id) {
-    std::uint8_t* b = static_cast<std::uint8_t*>(p);
-    std::uint64_t s = id * 0x9E3779B97F4A7C15ULL + 0x12345678;
-    for (std::size_t i = 0; i < size; ++i) { s = s * 6364136223846793005ULL + 1442695040888963407ULL; b[i] = static_cast<std::uint8_t>(s >> 56); }
+void count(Counter& c, std::uint64_t n = 1) { c.fetch_add(n, std::memory_order_relaxed); }
+
+// A deterministic pattern that belongs to one logical allocation.
+class Pattern {
+public:
+    explicit Pattern(std::uint64_t id) : state_(id * 0x9E3779B97F4A7C15ULL + 0x12345678) {}
+    std::uint8_t next() { state_ = state_ * 6364136223846793005ULL + 1442695040888963407ULL; return static_cast<std::uint8_t>(state_ >> 56); }
+private:
+    std::uint64_t state_;
+};
+
+void write_pattern(void* p, std::size_t size, std::uint64_t id) {
+    Pattern pattern(id);
+    for (std::uint8_t* b = static_cast<std::uint8_t*>(p); size-- > 0;) *b++ = pattern.next();
 }
 
-static bool verify_pattern(void* p, std::size_t size, std::uint64_t id) {
-    std::uint8_t* b = static_cast<std::uint8_t*>(p);
-    std::uint64_t s = id * 0x9E3779B97F4A7C15ULL + 0x12345678;
-    for (std::size_t i = 0; i < size; ++i) { s = s * 6364136223846793005ULL + 1442695040888963407ULL; if (b[i] != static_cast<std::uint8_t>(s >> 56)) return false; }
+bool verify_pattern(const void* p, std::size_t size, std::uint64_t id) {
+    Pattern pattern(id);
+    for (const std::uint8_t* b = static_cast<const std::uint8_t*>(p); size-- > 0;) if (*b++ != pattern.next()) return false;
     return true;
-}
-
-struct Pending {
-    AllocationId alloc_id = 0;
-    std::uint64_t trace_id = 0;
-    void* addr = nullptr;
-    std::size_t size = 0;
-};
-
-struct StreamState {
-    std::unordered_map<std::uint64_t, Pending> live;  // trace_id -> pending
-    LatencyCollector alloc_lat, free_lat, realloc_lat;
-    std::uint64_t ops = 0, successes = 0, failures = 0;
-    bool invariant_failed = false;
-};
-
-// How one entry is applied.
-//   touch:  write a deterministic pattern into each allocation and check it before
-//           the block is freed or reallocated (config.verify_payload). Only done for
-//           memory the host can address.
-//   record: count the operation in the latency and elapsed-time figures (false
-//           while warming up).
-// Latency covers the allocator call alone, never the pattern work around it.
-struct ApplyMode { bool touch = false; bool record = true; };
-
-void apply_entry(AllocatorStrategy& a, const TraceEntry& e, StreamState& st, std::uint64_t& total_ns,
-                 const ApplyMode& mode) {
-    ++st.ops;
-    AllocationResult res;
-    std::uint64_t spent = 0;
-    if (e.op == TraceOperationType::Allocate) {
-        AllocationRequest req{}; req.size = static_cast<std::size_t>(e.size); req.alignment = static_cast<std::size_t>(e.alignment); req.domain = e.domain; req.tag = e.tag;
-        const std::uint64_t t0 = now_ns();
-        res = a.allocate(req);
-        spent = now_ns() - t0;
-        if (res.error.ok()) {
-            st.live[e.id] = Pending{ res.id, e.id, res.address, res.size };
-            ++st.successes;
-            if (mode.touch) write_pattern(res.address, res.size, e.id);
-        } else { ++st.failures; }
-        if (mode.record) st.alloc_lat.add(spent);
-    } else if (e.op == TraceOperationType::Free) {
-        auto it = st.live.find(e.id);
-        if (it != st.live.end()) {
-            if (mode.touch && !verify_pattern(it->second.addr, it->second.size, e.id)) {
-                // The payload changed while the allocation was live: a failure of the run.
-                st.invariant_failed = true; ++st.failures;
-            }
-            const std::uint64_t t0 = now_ns();
-            Error err = a.free(it->second.alloc_id);
-            spent = now_ns() - t0;
-            if (err.ok()) ++st.successes; else ++st.failures;
-            if (mode.record) st.free_lat.add(spent);
-            st.live.erase(it);
-        } else { ++st.failures; if (mode.record) st.free_lat.add(0); }
-    } else if (e.op == TraceOperationType::Reallocate) {
-        auto it = st.live.find(e.id);
-        if (it != st.live.end()) {
-            if (mode.touch && !verify_pattern(it->second.addr, it->second.size, e.id)) {
-                st.invariant_failed = true; ++st.failures;
-            }
-            AllocationRequest req{}; req.size = static_cast<std::size_t>(e.size); req.alignment = static_cast<std::size_t>(e.alignment); req.domain = e.domain; req.tag = e.tag;
-            const std::uint64_t t0 = now_ns();
-            res = a.reallocate(it->second.alloc_id, req);
-            spent = now_ns() - t0;
-            if (res.error.ok()) {
-                it->second.addr = res.address; it->second.size = res.size;
-                ++st.successes;
-                if (mode.touch) write_pattern(res.address, res.size, e.id);
-            } else { ++st.failures; }
-            if (mode.record) st.realloc_lat.add(spent);
-        } else { ++st.failures; if (mode.record) st.realloc_lat.add(0); }
-    } else {
-        // trim / reset / barrier / phase marker
-        const std::uint64_t t0 = now_ns();
-        if (e.op == TraceOperationType::Trim) { Error err = a.trim(); if (!err.ok()) ++st.failures; }
-        else if (e.op == TraceOperationType::Reset) { Error err = a.reset(); if (!err.ok()) ++st.failures; }
-        spent = now_ns() - t0;
-    }
-    if (mode.record) total_ns += spent;
 }
 
 // Patterns are written from the host, so only into memory the host can address.
-bool host_addressable(const AllocatorStrategy& a) {
-    for (MemoryDomain d : a.capabilities().domains) if (d == MemoryDomain::Device) return false;
-    return true;
+bool host_addressable(const AllocatorCapabilities& c) {
+    return std::find(c.domains.begin(), c.domains.end(), MemoryDomain::Device) == c.domains.end();
+}
+
+// One logical allocation of the trace.
+struct Slot {
+    AllocationId handle = 0;
+    void* address = nullptr;
+    std::size_t size = 0;
+    std::uint64_t era = 0;                  // live only in the era in which it was allocated
+    bool live = false;
+    bool failed = false;                    // the last allocation did not succeed
+    bool shared = false;                    // several workers operate on it
+    std::uint32_t operations = 0;
+    WorkerId worker = 0;
+    std::atomic<std::uint32_t> done{0};     // operations that took place, if shared
+};
+
+struct Step { std::uint32_t slot = 0, turn = 0; };
+
+struct Worker {
+    WorkerId id = 0;
+    std::vector<std::uint64_t> entries;     // for more than one worker
+    LatencyCollector alloc, free, realloc;
+    // Read by other workers for a snapshot.
+    Counter operations{0}, successes{0}, failures{0}, skipped{0}, capacity{0}, payload_errors{0}, inside_ns{0};
+    Counter timed_other{0}, bytes_allocated{0}, bytes_freed{0};
+    Counter timed_allocs{0}, timed_frees{0}, timed_reallocs{0};
+};
+
+class Experiment {
+public:
+    Experiment(AllocatorStrategy& a, const Trace& trace, const ExperimentConfig& config, std::uint32_t threads, bool wall, BuildProvenance provenance)
+        : a_(a), caps_(a.capabilities()), trace_(trace), config_(config), wall_(wall),
+          touch_(config.verify_payload && host_addressable(caps_)) {
+        static IdGenerator ids;
+        result_.experiment_id = ids.next();
+        result_.allocator_id = a.id(); result_.allocator_name = a.name(); result_.kind = a.kind();
+        result_.capabilities = caps_; result_.seed = trace.seed;
+        result_.provenance = std::move(provenance);
+        if (result_.provenance.seed == 0) result_.provenance.seed = trace.seed;
+        const std::uint64_t raw = config.collect_raw_latency ? config.max_raw_samples : 0;
+        for (std::uint32_t t = 0; t < threads; ++t) {
+            workers_.push_back(std::make_unique<Worker>());
+            Worker& w = *workers_.back();
+            w.id = t;
+            w.alloc = w.free = w.realloc = LatencyCollector(raw);
+        }
+    }
+
+    ExperimentResult run() {
+        event(EventType::ExperimentStarted, 0, 0, result_.allocator_name);
+        prepare();
+        const std::uint64_t passes = std::max<std::uint64_t>(config_.iterations, 1);
+        for (std::uint64_t pass = 0; pass < passes && result_.error.ok(); ++pass) {
+            if (pass != 0) give_back_live();
+            warmup_ = pass == 0 ? std::min<std::uint64_t>(config_.warmup_ops, trace_.entry_count()) : 0;
+            one_pass();
+        }
+        finish();
+        event(result_.error.ok() ? EventType::ExperimentCompleted : EventType::ExperimentFailed, trace_.entry_count(), 0,
+              result_.error.ok() ? result_.allocator_name : result_.error.message);
+        return std::move(result_);
+    }
+
+private:
+    void event(EventType type, std::uint64_t step, WorkerId worker, std::string message) {
+        if (config_.events) config_.events->emit(type, step, worker, std::move(message));
+    }
+
+    void prepare() {
+        const std::size_t n = trace_.entry_count();
+        std::unordered_map<AllocationId, std::uint32_t> known;
+        steps_.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const TraceEntry& e = trace_.entries[i];
+            phased_ |= e.op == TraceOperationType::Barrier || e.op == TraceOperationType::Reset;
+            if (concerns_allocation(e)) steps_[i].slot = known.try_emplace(e.id, static_cast<std::uint32_t>(known.size())).first->second;
+            if (workers_.size() > 1) workers_[e.worker % workers_.size()]->entries.push_back(i);
+        }
+        phased_ = workers_.size() > 1 && (phased_ || config_.warmup_ops != 0);
+        slots_ = std::vector<Slot>(known.size());
+        for (std::size_t i = 0; i < n && workers_.size() > 1; ++i) {
+            const TraceEntry& e = trace_.entries[i];
+            if (!concerns_allocation(e)) continue;
+            Slot& s = slots_[steps_[i].slot];
+            const WorkerId worker = static_cast<WorkerId>(e.worker % workers_.size());
+            if (s.operations != 0 && s.worker != worker) s.shared = true;
+            s.worker = worker;
+            steps_[i].turn = s.operations++;
+        }
+        if (config_.capture) *config_.capture = trace_;
+    }
+
+    static bool concerns_allocation(const TraceEntry& e) {
+        return e.op == TraceOperationType::Allocate || e.op == TraceOperationType::Free || e.op == TraceOperationType::Reallocate;
+    }
+
+    void one_pass() {
+        done_ = 0; stage_ = 0;
+        for (Slot& s : slots_) s.done.store(0, std::memory_order_relaxed);
+        const std::uint64_t start = now_ns();
+        started_.store(start);
+        if (workers_.size() == 1) work(*workers_.front(), trace_.entry_count(), [](std::uint64_t i) { return i; });
+        else if (!in_threads()) return;
+        std::uint64_t waited = 0;
+        if (config_.sync_after_run) {
+            const std::uint64_t t0 = now_ns();
+            try { if (Error e = a_.sync()) result_.error = e; }
+            catch (const std::exception& e) { result_.error = make_error(ErrorCode::operation_failed, e.what()); }
+            waited = now_ns() - t0;
+        }
+        if (warmup_ >= trace_.entry_count()) return;   // nothing was measured
+        if (wall_) elapsed_ += now_ns() - started_.load();
+        else elapsed_ += waited;   // the calls themselves are added in total_elapsed()
+    }
+
+    // All workers start together, or none when a thread cannot be made.
+    bool in_threads() {
+        std::atomic<int> gate{0};
+        std::vector<std::thread> threads;
+        try {
+            threads.reserve(workers_.size());
+            for (auto& w : workers_) {
+                threads.emplace_back([this, &gate, worker = w.get()] {
+                    gate.wait(0);
+                    if (gate.load() == 1) work(*worker, worker->entries.size(), [worker](std::uint64_t i) { return worker->entries[static_cast<std::size_t>(i)]; });
+                });
+            }
+            started_.store(now_ns());
+            gate.store(1);
+        } catch (const std::exception& e) {
+            gate.store(2);
+            result_.error = make_error(ErrorCode::operation_failed, std::string("cannot start the workers: ") + e.what());
+        }
+        gate.notify_all();
+        for (std::thread& t : threads) t.join();
+        return result_.error.ok();
+    }
+
+    template <typename Index>
+    void work(Worker& w, std::uint64_t n, Index&& index) {
+        std::uint64_t gate = 0, seen = 0;   // entries that must be over before the next one starts
+        for (std::uint64_t k = 0; k < n; ++k) {
+            const std::uint64_t i = index(k);
+            const TraceEntry& e = trace_.entries[static_cast<std::size_t>(i)];
+            Slot* s = concerns_allocation(e) ? &slots_[steps_[static_cast<std::size_t>(i)].slot] : nullptr;
+            if (phased_) {
+                for (; seen <= i; ++seen) {
+                    const TraceOperationType op = trace_.entries[static_cast<std::size_t>(seen)].op;
+                    const bool alone = op == TraceOperationType::Barrier || op == TraceOperationType::Reset;
+                    if (seen == warmup_) gate = std::max(gate, seen);
+                    if (seen != 0 && separates(seen - 1)) gate = seen;
+                    if (alone) gate = seen;
+                }
+                wait_for(done_, gate);
+            }
+            if (!phased_ && i == warmup_) started_.store(now_ns());   // one worker: the warm-up is over
+            if (s && s->shared) wait_for(s->done, steps_[static_cast<std::size_t>(i)].turn);
+            perform(w, i, e, s);
+            count(w.operations);
+            if (s && s->shared) { s->done.fetch_add(1); s->done.notify_all(); }
+            if (phased_) {
+                if (done_.fetch_add(1) + 1 == warmup_) started_.store(now_ns());
+                done_.notify_all();
+            }
+            if (config_.snapshot_interval != 0 && i >= warmup_) snapshot(w, i);
+        }
+    }
+
+    bool separates(std::uint64_t i) const {
+        const TraceOperationType op = trace_.entries[static_cast<std::size_t>(i)].op;
+        return op == TraceOperationType::Barrier || op == TraceOperationType::Reset;
+    }
+
+    template <typename T>
+    static void wait_for(const std::atomic<T>& value, T at_least) {
+        for (T v = value.load(); v < at_least; v = value.load()) value.wait(v);
+    }
+
+    // The outcome of one entry. Nothing thrown by a strategy leaves this function.
+    void perform(Worker& w, std::uint64_t i, const TraceEntry& e, Slot* s) noexcept {
+        const bool timed = i >= warmup_;
+        Error error;
+        bool attempted = true;
+        try {
+            switch (e.op) {
+                case TraceOperationType::Allocate: error = allocate(w, i, e, *s, timed); break;
+                case TraceOperationType::Free: error = free(w, i, e, *s, timed, attempted); break;
+                case TraceOperationType::Reallocate: error = reallocate(w, i, e, *s, timed, attempted); break;
+                case TraceOperationType::Trim: error = maintain(w, timed, attempted, caps_.supports_trim, [&] { return a_.trim(); }); break;
+                case TraceOperationType::Reset:
+                    if (!caps_.supports_reset) give_back_live();
+                    error = maintain(w, timed, attempted, caps_.supports_reset, [&] { return a_.reset(); });
+                    ++era_;   // nothing of the trace survives a reset
+                    break;
+                default: return;   // a barrier or marker calls nothing
+            }
+            if (!attempted) { count(w.skipped); return; }
+            if (error.ok()) count(w.successes);
+            else {
+                count(w.failures);
+                if (error.code == ErrorCode::capacity_exceeded || error.code == ErrorCode::out_of_memory) count(w.capacity);
+                const EventType type = e.op == TraceOperationType::Free ? EventType::FreeFailed : e.op == TraceOperationType::Reallocate ? EventType::ReallocFailed : EventType::AllocationFailed;
+                if (concerns_allocation(e)) event(type, i, w.id, std::string(error.code_name()) + ": " + error.message);
+            }
+            if (config_.capture) {
+                TraceEntry& out = config_.capture->entries[static_cast<std::size_t>(i)];
+                out.has_status = true; out.status_success = error.ok(); out.error_code = static_cast<std::uint16_t>(error.code);
+            }
+        } catch (...) {
+            // The strategy threw instead of answering, or there is no memory for the record.
+            count(w.failures);
+            if (e.op == TraceOperationType::Allocate) { s->live = false; s->failed = true; }
+        }
+    }
+
+    bool is_live(const Slot& s) const { return s.live && s.era == era_; }
+
+    static AllocationRequest request(const TraceEntry& e) {
+        AllocationRequest r;
+        r.size = static_cast<std::size_t>(e.size); r.alignment = static_cast<std::size_t>(e.alignment);
+        r.domain = e.domain; r.tag = e.tag;
+        return r;
+    }
+
+    // Latency covers the allocator call alone, never the pattern work around it.
+    template <typename F>
+    auto measure(Worker& w, bool timed, std::uint64_t& spent, F&& call) {
+        const std::uint64_t t0 = now_ns();
+        auto r = call();
+        spent = now_ns() - t0;
+        if (timed) count(w.inside_ns, spent);
+        return r;
+    }
+
+    void check_payload(Worker& w, std::uint64_t i, const TraceEntry& e, const void* p, std::size_t size) {
+        if (!touch_ || verify_pattern(p, size, e.id)) return;
+        // The payload changed while the allocation was live: a failure of the run.
+        count(w.payload_errors); count(w.failures);
+        event(EventType::InvariantFailed, i, w.id, "the payload of allocation " + std::to_string(e.id) + " changed");
+    }
+
+    Error allocate(Worker& w, std::uint64_t, const TraceEntry& e, Slot& s, bool timed) {
+        if (is_live(s)) return make_error(ErrorCode::already_live, "the trace allocates an id that is live");
+        std::uint64_t spent = 0;
+        AllocationResult r = measure(w, timed, spent, [&] { return a_.allocate(request(e)); });
+        s.failed = !r.error.ok(); s.live = r.error.ok(); s.era = era_;
+        if (!r.error.ok()) return r.error;
+        s.handle = r.id; s.address = r.address; s.size = r.size;
+        if (touch_) write_pattern(r.address, r.size, e.id);
+        if (timed) { w.alloc.add(spent); count(w.timed_allocs); count(w.bytes_allocated, r.size); }
+        return Error{};
+    }
+
+    // An operation on an allocation that is not there: the consequence of a failure, or a
+    // trace that is not valid.
+    static Error missing(const Slot& s, bool& attempted) {
+        attempted = !s.failed;
+        return make_error(ErrorCode::invalid_handle, "the trace names an allocation that is not live");
+    }
+
+    Error free(Worker& w, std::uint64_t i, const TraceEntry& e, Slot& s, bool timed, bool& attempted) {
+        if (!is_live(s)) return missing(s, attempted);
+        check_payload(w, i, e, s.address, s.size);
+        s.live = false;
+        if (!caps_.supports_free) { attempted = false; return Error{}; }
+        std::uint64_t spent = 0;
+        Error error = measure(w, timed, spent, [&] { return a_.free(s.handle); });
+        if (error.ok() && timed) { w.free.add(spent); count(w.timed_frees); count(w.bytes_freed, s.size); }
+        return error;
+    }
+
+    Error reallocate(Worker& w, std::uint64_t i, const TraceEntry& e, Slot& s, bool timed, bool& attempted) {
+        if (!is_live(s)) return missing(s, attempted);
+        if (!caps_.supports_reallocate) { attempted = false; return Error{}; }
+        check_payload(w, i, e, s.address, s.size);
+        std::uint64_t spent = 0;
+        AllocationResult r = measure(w, timed, spent, [&] { return a_.reallocate(s.handle, request(e)); });
+        if (!r.error.ok()) return r.error;   // the allocation is as it was
+        const std::size_t before = std::exchange(s.size, r.size);
+        s.handle = r.id; s.address = r.address;
+        check_payload(w, i, e, r.address, std::min(before, r.size));   // the content came along
+        if (touch_) write_pattern(r.address, r.size, e.id);
+        if (timed) { w.realloc.add(spent); count(w.timed_reallocs); count(w.bytes_allocated, r.size); count(w.bytes_freed, before); }
+        return Error{};
+    }
+
+    template <typename F>
+    Error maintain(Worker& w, bool timed, bool& attempted, bool supported, F&& call) {
+        if (!supported) { attempted = false; return Error{}; }
+        std::uint64_t spent = 0;
+        Error error = measure(w, timed, spent, std::forward<F>(call));
+        if (error.ok() && timed) count(w.timed_other);
+        return error;
+    }
+
+    // Between passes, and for a reset the strategy does not have: outside the measurement.
+    void give_back_live() {
+        const bool all_at_once = !caps_.supports_free && caps_.supports_reset;
+        if (all_at_once) (void)a_.reset();
+        for (Slot& s : slots_) {
+            if (is_live(s) && caps_.supports_free) (void)a_.free(s.handle);
+            s.live = s.failed = false;
+        }
+    }
+
+    ThroughputSummary throughput(std::uint64_t elapsed) const {
+        ThroughputSummary t;
+        for (const auto& w : workers_) {
+            t.allocations += w->timed_allocs; t.frees += w->timed_frees; t.reallocations += w->timed_reallocs;
+            t.operations += w->timed_allocs + w->timed_frees + w->timed_reallocs + w->timed_other;
+            t.bytes_allocated += w->bytes_allocated; t.bytes_freed += w->bytes_freed;
+        }
+        t.elapsed_seconds = static_cast<double>(elapsed) / 1e9;
+        return t;
+    }
+
+    std::uint64_t total(Counter Worker::* counter) const {
+        std::uint64_t n = 0;
+        for (const auto& w : workers_) n += (*w).*counter;
+        return n;
+    }
+
+    void snapshot(Worker& w, std::uint64_t i) noexcept {
+        const std::uint64_t n = stage_.fetch_add(1) + 1;
+        if (n % config_.snapshot_interval != 0) return;
+        try {
+            const AllocatorStatistics st = a_.statistics();
+            ExperimentSnapshot s;
+            s.experiment_id = result_.experiment_id; s.allocator_id = result_.allocator_id; s.allocator_name = result_.allocator_name;
+            s.allocator_config = result_.provenance.allocator_config;
+            s.step = warmup_ + n; s.seed = trace_.seed;
+            s.live = st.live; s.fragmentation = st.fragmentation; s.accounting = st.accounting; s.reuse = st.reuse;
+            s.success_count = total(&Worker::successes); s.failure_count = total(&Worker::failures); s.capacity_reached_count = total(&Worker::capacity);
+            s.throughput = throughput(wall_ ? elapsed_ + now_ns() - started_.load() : elapsed_ + total(&Worker::inside_ns));
+            s.trace_position = std::to_string(i);
+            s.capabilities = caps_; s.provenance = result_.provenance;
+            {
+                std::lock_guard lock(snapshots_mutex_);
+                if (result_.snapshots.size() >= kMaxSnapshots) return;
+                s.snapshot_id = result_.snapshots.size() + 1;
+                result_.snapshots.push_back(std::move(s));
+            }
+            event(EventType::FragmentationSample, i, w.id, "external fragmentation " + std::to_string(st.fragmentation.external_fragmentation));
+        } catch (...) { /* a run without this sample is still valid */ }
+    }
+
+    void finish() {
+        const AllocatorStatistics st = a_.statistics();
+        result_.live = st.live; result_.accounting = st.accounting; result_.fragmentation = st.fragmentation; result_.reuse = st.reuse;
+        result_.growth_events = st.growth_events; result_.split_count = st.split_count; result_.merge_count = st.merge_count;
+        result_.search_depth_total = st.search_depth_total;
+        result_.operations = total(&Worker::operations);
+        result_.success_count = total(&Worker::successes); result_.failure_count = total(&Worker::failures);
+        result_.skipped_count = total(&Worker::skipped); result_.capacity_reached_count = total(&Worker::capacity);
+        result_.payload_errors = total(&Worker::payload_errors);
+        result_.elapsed_ns = wall_ ? elapsed_ : elapsed_ + total(&Worker::inside_ns);
+        result_.throughput = throughput(result_.elapsed_ns);
+        for (const auto& w : workers_) {
+            WorkerResult r;
+            r.worker = w->id; r.ops = w->operations; r.successes = w->successes; r.failures = w->failures; r.skipped = w->skipped;
+            r.alloc_latency = w->alloc.summary(); r.free_latency = w->free.summary(); r.realloc_latency = w->realloc.summary();
+            r.elapsed_ns = static_cast<double>(w->inside_ns);
+            result_.workers.push_back(r);
+        }
+        Worker& all = *workers_.front();
+        for (std::size_t t = 1; t < workers_.size(); ++t) {
+            all.alloc.merge(workers_[t]->alloc); all.free.merge(workers_[t]->free); all.realloc.merge(workers_[t]->realloc);
+        }
+        result_.alloc_latency = all.alloc.summary(); result_.free_latency = all.free.summary(); result_.realloc_latency = all.realloc.summary();
+    }
+
+    AllocatorStrategy& a_;
+    const AllocatorCapabilities caps_;
+    const Trace& trace_;
+    const ExperimentConfig& config_;
+    const bool wall_, touch_;
+    ExperimentResult result_;
+    std::vector<std::unique_ptr<Worker>> workers_;
+    std::vector<Slot> slots_;
+    std::vector<Step> steps_;
+    bool phased_ = false;            // the workers wait for each other at some entries
+    std::uint64_t warmup_ = 0;       // entries of this pass that are not measured
+    std::uint64_t era_ = 0;          // changed by a reset, while no other entry runs
+    std::uint64_t elapsed_ = 0;
+    Counter done_{0}, stage_{0}, started_{0};
+    std::mutex snapshots_mutex_;
+};
+
+ExperimentResult refused(const AllocatorStrategy& a, const Trace& trace, BuildProvenance provenance, ErrorCode code, const char* why) {
+    ExperimentResult r;
+    r.error = make_error(code, why);
+    r.allocator_id = a.id(); r.allocator_name = a.name(); r.kind = a.kind(); r.capabilities = a.capabilities();
+    r.seed = trace.seed; r.provenance = std::move(provenance);
+    return r;
 }
 
 } // namespace
 
-ExperimentResult run_replay(AllocatorStrategy& allocator, const Trace& trace,
-                            const ExperimentConfig& config, BuildProvenance provenance) {
-    ExperimentResult result{};
-    result.experiment_id = 1;
-    result.allocator_id = allocator.id();
-    result.allocator_name = allocator.name();
-    result.kind = allocator.kind();
-    result.capabilities = allocator.capabilities();
-    result.seed = trace.seed;
-    result.operations = trace.entry_count();
-    result.provenance = std::move(provenance);
-
-    StreamState st;
-    st.alloc_lat = LatencyCollector(config.max_raw_samples);
-    st.free_lat = LatencyCollector(config.max_raw_samples);
-    st.realloc_lat = LatencyCollector(config.max_raw_samples);
-    SnapshotId snap_id = 0;
-    std::uint64_t elapsed = 0;
-    std::uint64_t warm = std::min(config.warmup_ops, trace.entry_count());
-    ApplyMode mode;
-    mode.touch = config.verify_payload && host_addressable(allocator);
-    for (std::uint64_t i = 0; i < trace.entry_count(); ++i) {
-        mode.record = i >= warm;   // warm-up operations run, but are not timed
-        apply_entry(allocator, trace.entries[i], st, elapsed, mode);
-        if (config.snapshot_interval && i >= warm && (i % config.snapshot_interval == 0)) {
-            ExperimentSnapshot snap{};
-            snap.snapshot_id = ++snap_id; snap.experiment_id = result.experiment_id;
-            snap.allocator_id = allocator.id(); snap.allocator_name = allocator.name();
-            snap.step = i; snap.seed = trace.seed;
-            AllocatorStatistics s = allocator.statistics();
-            snap.live = s.live; snap.fragmentation = s.fragmentation; snap.accounting = s.accounting;
-            snap.reuse = s.reuse; snap.success_count = s.success_count; snap.failure_count = s.failure_count;
-            snap.capabilities = allocator.capabilities(); snap.provenance = result.provenance;
-            snap.trace_position = std::to_string(i);
-            result.snapshots.push_back(snap);
-        }
-    }
-    if (config.sync_after_run && allocator.capabilities().supports_trim) allocator.trim();
-    AllocatorStatistics final_stats = allocator.statistics();
-    result.live = final_stats.live;
-    result.accounting = final_stats.accounting;
-    result.fragmentation = final_stats.fragmentation;
-    result.reuse = final_stats.reuse;
-    result.success_count = st.successes; result.failure_count = st.failures;
-    result.alloc_latency = st.alloc_lat.summary();
-    result.free_latency = st.free_lat.summary();
-    result.realloc_latency = st.realloc_lat.summary();
-    result.elapsed_ns = elapsed;
-    WorkerResult wr; wr.worker = 0; wr.ops = st.ops; wr.successes = st.successes; wr.failures = st.failures;
-    wr.alloc_latency = st.alloc_lat.summary(); wr.free_latency = st.free_lat.summary(); wr.realloc_latency = st.realloc_lat.summary();
-    wr.elapsed_ns = static_cast<double>(elapsed);
-    result.workers.push_back(wr);
-    result.throughput.elapsed_seconds = static_cast<double>(elapsed) / 1e9;
-    result.throughput.allocations = st.alloc_lat.count();
-    result.throughput.frees = st.free_lat.count();
-    result.throughput.reallocations = st.realloc_lat.count();
-    result.throughput.operations = st.ops;
-    result.throughput.bytes_allocated = final_stats.accounting.total_granted_bytes;
-    result.throughput.bytes_freed = final_stats.accounting.total_granted_bytes - final_stats.live.live_bytes;
-    return result;
+ExperimentResult run_replay(AllocatorStrategy& allocator, const Trace& trace, const ExperimentConfig& config, BuildProvenance provenance) {
+    if (config.threads > 1) return refused(allocator, trace, std::move(provenance), ErrorCode::invalid_config, "a replay is sequential; run_concurrent takes several threads");
+    return Experiment(allocator, trace, config, 1, false, std::move(provenance)).run();
 }
 
-ExperimentResult run_concurrent(AllocatorStrategy& allocator, const Trace& trace,
-                                const ExperimentConfig& config, std::uint32_t threads,
+ExperimentResult run_concurrent(AllocatorStrategy& allocator, const Trace& trace, const ExperimentConfig& config, std::uint32_t threads,
                                 BuildProvenance provenance) {
-    ExperimentResult result{};
-    result.experiment_id = 1;
-    result.allocator_id = allocator.id();
-    result.allocator_name = allocator.name();
-    result.kind = allocator.kind();
-    result.capabilities = allocator.capabilities();
-    result.seed = trace.seed;
-    result.operations = trace.entry_count();
-    result.provenance = std::move(provenance);
-    if (threads == 0) threads = 1;
-
-    std::vector<std::vector<const TraceEntry*>> per_worker(threads);
-    for (const auto& e : trace.entries) {
-        WorkerId w = e.worker % threads;
-        per_worker[w].push_back(&e);
-    }
-
-    std::vector<StreamState> states(threads);
-    for (auto& st : states) { st.alloc_lat = LatencyCollector(config.max_raw_samples); st.free_lat = LatencyCollector(config.max_raw_samples); st.realloc_lat = LatencyCollector(config.max_raw_samples); }
-    std::vector<std::uint64_t> elapsed(threads, 0);
-    std::vector<std::thread> workers;
-    workers.reserve(threads);
-    ApplyMode mode;
-    mode.touch = config.verify_payload && host_addressable(allocator);
-    for (std::uint32_t t = 0; t < threads; ++t) {
-        workers.emplace_back([&, t] {
-            std::uint64_t el = 0;
-            for (const TraceEntry* e : per_worker[t]) apply_entry(allocator, *e, states[t], el, mode);
-            elapsed[t] = el;
-        });
-    }
-    for (auto& w : workers) w.join();
-
-    AllocatorStatistics final_stats = allocator.statistics();
-    result.live = final_stats.live;
-    result.accounting = final_stats.accounting;
-    result.fragmentation = final_stats.fragmentation;
-    result.reuse = final_stats.reuse;
-    result.success_count = 0; result.failure_count = 0;
-    LatencyCollector agg_alloc(config.max_raw_samples), agg_free(config.max_raw_samples), agg_realloc(config.max_raw_samples);
-    for (std::uint32_t t = 0; t < threads; ++t) {
-        result.success_count += states[t].successes; result.failure_count += states[t].failures;
-        agg_alloc.merge(states[t].alloc_lat); agg_free.merge(states[t].free_lat); agg_realloc.merge(states[t].realloc_lat);
-        WorkerResult wr; wr.worker = t; wr.ops = states[t].ops; wr.successes = states[t].successes; wr.failures = states[t].failures;
-        wr.alloc_latency = states[t].alloc_lat.summary();
-        wr.free_latency = states[t].free_lat.summary();
-        wr.realloc_latency = states[t].realloc_lat.summary();
-        wr.elapsed_ns = static_cast<double>(elapsed[t]);
-        result.workers.push_back(wr);
-    }
-    result.alloc_latency = agg_alloc.summary();
-    result.free_latency = agg_free.summary();
-    result.realloc_latency = agg_realloc.summary();
-    std::uint64_t max_elapsed = 0; for (auto e : elapsed) max_elapsed = std::max(max_elapsed, e);
-    result.elapsed_ns = max_elapsed;
-    result.throughput.elapsed_seconds = static_cast<double>(max_elapsed) / 1e9;
-    result.throughput.allocations = agg_alloc.count();
-    result.throughput.frees = agg_free.count();
-    result.throughput.reallocations = agg_realloc.count();
-    result.throughput.operations = result.success_count + result.failure_count;
-    result.throughput.bytes_allocated = final_stats.accounting.total_granted_bytes;
-    result.throughput.bytes_freed = final_stats.accounting.total_granted_bytes - final_stats.live.live_bytes;
-    return result;
+    const AllocatorCapabilities& c = allocator.capabilities();
+    if (threads > Bounds{}.max_threads) return refused(allocator, trace, std::move(provenance), ErrorCode::invalid_config, "too many threads");
+    if (threads > 1 && (!c.is_thread_safe || c.is_single_thread_only))
+        return refused(allocator, trace, std::move(provenance), ErrorCode::concurrency_violation, "the strategy is not thread-safe");
+    return Experiment(allocator, trace, config, std::max(threads, 1u), true, std::move(provenance)).run();
 }
 
 } // namespace allocator_lab

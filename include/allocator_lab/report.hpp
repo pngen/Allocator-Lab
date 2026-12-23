@@ -51,8 +51,13 @@ struct ComparisonReport {
 /// Build a normalized comparison from experiment results. Order follows input.
 ComparisonReport build_comparison(const std::vector<ExperimentResult>& results);
 
+/// The dimensions are throughput, p99, latency, memory_overhead, fragmentation and
+/// failure_resilience. Any other name and a negative weight are errors.
+Error check_weights(const std::vector<WeightDimension>& weights);
+
 /// Attach a caller-configured weighted score. Higher weight -> more important.
-/// Score is normalized per dimension to [0,1] by best-in-set; higher is better.
+/// Score is normalized per dimension to [0,1] by best-in-set; higher is better. Without
+/// a valid weight there is no score.
 void apply_weighted_score(ComparisonReport& report);
 
 // Human-readable / machine-readable emission.

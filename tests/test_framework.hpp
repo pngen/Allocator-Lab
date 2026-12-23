@@ -24,7 +24,8 @@ struct Registrar {
     Registrar(const char* name, TestFn fn) { test_registry().emplace_back(std::string(name), fn); }
 };
 
-inline int run_all() {
+// With a name only the test of exactly this name runs.
+inline int run_all(const std::string& only = {}) {
     std::string filter;
     {
         char* buf = nullptr; std::size_t len = 0;
@@ -33,6 +34,7 @@ inline int run_all() {
     int failed = 0; int ran = 0;
     for (auto& t : test_registry()) {
         if (!filter.empty() && std::string(t.first).find(filter) == std::string::npos) continue;
+        if (!only.empty() && t.first != only) continue;
         ++ran;
         try { t.second(); std::cout << "[ OK ] " << t.first << "\n" << std::flush; }
         catch (const CheckFailed& cf) { std::cout << "[FAIL] " << t.first << " | " << cf.file << ":" << cf.line << " " << cf.expr << "\n" << std::flush; ++failed; }
@@ -40,7 +42,7 @@ inline int run_all() {
         catch (...) { std::cout << "[FAIL] " << t.first << " | unexpected non-std exception\n" << std::flush; ++failed; }
     }
     std::cout << "\n" << ran - failed << "/" << ran << " tests passed\n" << std::flush;
-    return failed;
+    return failed != 0 || ran == 0 ? 1 : 0;   // no test at all is no success
 }
 
 } // namespace al_test
