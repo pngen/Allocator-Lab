@@ -3,8 +3,10 @@
 #include "tests/test_helpers.hpp"
 #include "allocator_lab/detail/rng.hpp"
 #include "allocator_lab/experiment.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -53,6 +55,46 @@ TEST(concurrent_workload_runs_clean) {
         ExperimentResult res = run_concurrent(a, trace, ec, t, BuildProvenance{});
         REQUIRE(res.failure_count == 0);
         REQUIRE(a.statistics().live.live_count == 0);
+    }
+}
+
+namespace {
+// Every allocation keeps a processor busy for two milliseconds; when the first one began
+// and the last one ended is kept.
+class Timed : public SystemAllocator {
+public:
+    AllocationResult allocate(const AllocationRequest& request) override {
+        const auto begin = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(2)) {}
+        AllocationResult r = SystemAllocator::allocate(request);
+        const auto end = std::chrono::steady_clock::now();
+        std::lock_guard lock(times_);
+        begin_ = std::min(begin_, begin); end_ = std::max(end_, end);
+        return r;
+    }
+    std::uint64_t span_ns() const { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end_ - begin_).count()); }
+private:
+    std::mutex times_;
+    std::chrono::steady_clock::time_point begin_ = std::chrono::steady_clock::time_point::max();
+    std::chrono::steady_clock::time_point end_ = std::chrono::steady_clock::time_point::min();
+};
+} // namespace
+
+TEST(concurrent_time_starts_with_the_first_worker) {
+    // More workers than processors: most start late, also the one with the first entry.
+    const std::uint32_t threads = std::clamp(std::thread::hardware_concurrency() * 8, 64u, 512u);
+    for (std::uint32_t first : { threads / 4, threads / 3, threads / 2, threads - 1 }) {
+        Trace trace;
+        for (std::uint32_t i = 0; i < threads; ++i) {
+            TraceEntry e;
+            e.seq = e.step = i; e.id = i + 1; e.size = 64; e.worker = (first + i) % threads;
+            trace.entries.push_back(e);
+        }
+        Timed a;
+        const ExperimentResult r = run_concurrent(a, trace, ExperimentConfig{}, threads, BuildProvenance{});
+        REQUIRE(r.error.ok());
+        REQUIRE_EQ(r.success_count, threads);
+        REQUIRE(r.elapsed_ns >= a.span_ns());
     }
 }
 

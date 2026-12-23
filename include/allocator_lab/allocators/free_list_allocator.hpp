@@ -23,8 +23,9 @@ public:
     FreeListAllocator(std::size_t superblock_size = 256u * 1024, std::size_t max_bytes = size_t(-1),
                       std::string name = "free_list", std::uint64_t field_id = 0)
         : AllocatorBase(field_id, std::move(name), AllocatorKind::FreeList),
-          // Zero means the default. Blocks lie at multiples of 16.
-          superblock_size_(align_up(superblock_size ? superblock_size : 256u * 1024, 16)) {
+          // Zero means the default, and more than the lab allows means all of that. Blocks
+          // lie at multiples of 16.
+          superblock_size_(align_up(static_cast<std::size_t>(std::min<std::uint64_t>(superblock_size ? superblock_size : 256u * 1024, bounds_.max_total_reserved_bytes)), 16)) {
         set_limit(max_bytes);
         AllocatorCapabilities c;
         c.supports_trim = c.supports_reset = true;

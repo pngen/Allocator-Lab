@@ -60,6 +60,7 @@ bool host_addressable(const AllocatorCapabilities& c) {
 
 // One logical allocation of the trace.
 struct Slot {
+    AllocationId id = 0;                    // in the trace
     AllocationId handle = 0;
     void* address = nullptr;
     std::size_t size = 0;
@@ -111,7 +112,9 @@ public:
         for (std::uint64_t pass = 0; pass < passes && result_.error.ok(); ++pass) {
             if (pass != 0) give_back_live();
             warmup_ = pass == 0 ? std::min<std::uint64_t>(config_.warmup_ops, trace_.entry_count()) : 0;
+            before_ = pass * trace_.entry_count();
             one_pass();
+            check_live(*workers_.front(), trace_.entry_count());
         }
         finish();
         event(result_.error.ok() ? EventType::ExperimentCompleted : EventType::ExperimentFailed, trace_.entry_count(), 0,
@@ -136,6 +139,7 @@ private:
         }
         phased_ = workers_.size() > 1 && (phased_ || config_.warmup_ops != 0);
         slots_ = std::vector<Slot>(known.size());
+        for (const auto& kv : known) slots_[kv.second].id = kv.first;
         for (std::size_t i = 0; i < n && workers_.size() > 1; ++i) {
             const TraceEntry& e = trace_.entries[i];
             if (!concerns_allocation(e)) continue;
@@ -155,6 +159,8 @@ private:
     void one_pass() {
         done_ = 0; stage_ = 0;
         for (Slot& s : slots_) s.done.store(0, std::memory_order_relaxed);
+        // Only outcomes of this pass are recorded, none that the trace came with.
+        if (config_.capture) for (TraceEntry& e : config_.capture->entries) { e.has_status = e.status_success = false; e.error_code = 0; }
         const std::uint64_t start = now_ns();
         started_.store(start);
         if (workers_.size() == 1) work(*workers_.front(), trace_.entry_count(), [](std::uint64_t i) { return i; });
@@ -211,13 +217,14 @@ private:
                 }
                 wait_for(done_, gate);
             }
-            if (!phased_ && i == warmup_) started_.store(now_ns());   // one worker: the warm-up is over
+            if (!phased_ && warmup_ != 0 && i == warmup_) started_.store(now_ns());   // one worker: the warm-up is over
             if (s && s->shared) wait_for(s->done, steps_[static_cast<std::size_t>(i)].turn);
             perform(w, i, e, s);
             count(w.operations);
             if (s && s->shared) { s->done.fetch_add(1); s->done.notify_all(); }
             if (phased_) {
-                if (done_.fetch_add(1) + 1 == warmup_) started_.store(now_ns());
+                if (i < warmup_) started_.store(now_ns());   // before anybody goes on past the warm-up
+                done_.fetch_add(1);
                 done_.notify_all();
             }
             if (config_.snapshot_interval != 0 && i >= warmup_) snapshot(w, i);
@@ -246,6 +253,7 @@ private:
                 case TraceOperationType::Reallocate: error = reallocate(w, i, e, *s, timed, attempted); break;
                 case TraceOperationType::Trim: error = maintain(w, timed, attempted, caps_.supports_trim, [&] { return a_.trim(); }); break;
                 case TraceOperationType::Reset:
+                    check_live(w, i);
                     if (!caps_.supports_reset) give_back_live();
                     error = maintain(w, timed, attempted, caps_.supports_reset, [&] { return a_.reset(); });
                     ++era_;   // nothing of the trace survives a reset
@@ -260,15 +268,19 @@ private:
                 const EventType type = e.op == TraceOperationType::Free ? EventType::FreeFailed : e.op == TraceOperationType::Reallocate ? EventType::ReallocFailed : EventType::AllocationFailed;
                 if (concerns_allocation(e)) event(type, i, w.id, std::string(error.code_name()) + ": " + error.message);
             }
-            if (config_.capture) {
-                TraceEntry& out = config_.capture->entries[static_cast<std::size_t>(i)];
-                out.has_status = true; out.status_success = error.ok(); out.error_code = static_cast<std::uint16_t>(error.code);
-            }
+            record(i, error.code);
         } catch (...) {
             // The strategy threw instead of answering, or there is no memory for the record.
             count(w.failures);
             if (e.op == TraceOperationType::Allocate) { s->live = false; s->failed = true; }
+            record(i, ErrorCode::operation_failed);
         }
+    }
+
+    void record(std::uint64_t i, ErrorCode code) noexcept {
+        if (!config_.capture) return;
+        TraceEntry& out = config_.capture->entries[static_cast<std::size_t>(i)];
+        out.has_status = true; out.status_success = code == ErrorCode::none; out.error_code = static_cast<std::uint16_t>(code);
     }
 
     bool is_live(const Slot& s) const { return s.live && s.era == era_; }
@@ -290,11 +302,18 @@ private:
         return r;
     }
 
-    void check_payload(Worker& w, std::uint64_t i, const TraceEntry& e, const void* p, std::size_t size) {
-        if (!touch_ || verify_pattern(p, size, e.id)) return;
+    bool check_payload(Worker& w, std::uint64_t i, AllocationId id, const void* p, std::size_t size) {
+        if (!touch_ || verify_pattern(p, size, id)) return true;
         // The payload changed while the allocation was live: a failure of the run.
         count(w.payload_errors); count(w.failures);
-        event(EventType::InvariantFailed, i, w.id, "the payload of allocation " + std::to_string(e.id) + " changed");
+        event(EventType::InvariantFailed, i, w.id, "the payload of allocation " + std::to_string(id) + " changed");
+        return false;
+    }
+
+    // Allocations that no free of the trace ends: before a reset and at the end of a pass,
+    // while no other entry runs.
+    void check_live(Worker& w, std::uint64_t i) {
+        if (touch_) for (const Slot& s : slots_) if (is_live(s)) check_payload(w, i, s.id, s.address, s.size);
     }
 
     Error allocate(Worker& w, std::uint64_t, const TraceEntry& e, Slot& s, bool timed) {
@@ -318,7 +337,7 @@ private:
 
     Error free(Worker& w, std::uint64_t i, const TraceEntry& e, Slot& s, bool timed, bool& attempted) {
         if (!is_live(s)) return missing(s, attempted);
-        check_payload(w, i, e, s.address, s.size);
+        check_payload(w, i, e.id, s.address, s.size);
         s.live = false;
         if (!caps_.supports_free) { attempted = false; return Error{}; }
         std::uint64_t spent = 0;
@@ -330,13 +349,13 @@ private:
     Error reallocate(Worker& w, std::uint64_t i, const TraceEntry& e, Slot& s, bool timed, bool& attempted) {
         if (!is_live(s)) return missing(s, attempted);
         if (!caps_.supports_reallocate) { attempted = false; return Error{}; }
-        check_payload(w, i, e, s.address, s.size);
+        const bool intact = check_payload(w, i, e.id, s.address, s.size);
         std::uint64_t spent = 0;
         AllocationResult r = measure(w, timed, spent, [&] { return a_.reallocate(s.handle, request(e)); });
         if (!r.error.ok()) return r.error;   // the allocation is as it was
         const std::size_t before = std::exchange(s.size, r.size);
         s.handle = r.id; s.address = r.address;
-        check_payload(w, i, e, r.address, std::min(before, r.size));   // the content came along
+        if (intact) check_payload(w, i, e.id, r.address, std::min(before, r.size));   // the content came along
         if (touch_) write_pattern(r.address, r.size, e.id);
         if (timed) { w.realloc.add(spent); count(w.timed_reallocs); count(w.bytes_allocated, r.size); count(w.bytes_freed, before); }
         return Error{};
@@ -386,7 +405,7 @@ private:
             ExperimentSnapshot s;
             s.experiment_id = result_.experiment_id; s.allocator_id = result_.allocator_id; s.allocator_name = result_.allocator_name;
             s.allocator_config = result_.provenance.allocator_config;
-            s.step = warmup_ + n; s.seed = trace_.seed;
+            s.step = before_ + warmup_ + n; s.seed = trace_.seed;
             s.live = st.live; s.fragmentation = st.fragmentation; s.accounting = st.accounting; s.reuse = st.reuse;
             s.success_count = total(&Worker::successes); s.failure_count = total(&Worker::failures); s.capacity_reached_count = total(&Worker::capacity);
             s.throughput = throughput(wall_ ? elapsed_ + now_ns() - started_.load() : elapsed_ + total(&Worker::inside_ns));
@@ -398,7 +417,8 @@ private:
                 s.snapshot_id = result_.snapshots.size() + 1;
                 result_.snapshots.push_back(std::move(s));
             }
-            event(EventType::FragmentationSample, i, w.id, "external fragmentation " + std::to_string(st.fragmentation.external_fragmentation));
+            event(EventType::FragmentationSample, i, w.id, "external fragmentation " +
+                  (st.fragmentation.external_observable ? std::to_string(st.fragmentation.external_fragmentation) : std::string("unsupported")));
         } catch (...) { /* a run without this sample is still valid */ }
     }
 
@@ -437,6 +457,7 @@ private:
     std::vector<Slot> slots_;
     std::vector<Step> steps_;
     bool phased_ = false;            // the workers wait for each other at some entries
+    std::uint64_t before_ = 0;       // entries of the passes before this one
     std::uint64_t warmup_ = 0;       // entries of this pass that are not measured
     std::uint64_t era_ = 0;          // changed by a reset, while no other entry runs
     std::uint64_t elapsed_ = 0;

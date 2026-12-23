@@ -35,6 +35,9 @@ struct ComparisonEntry {
     std::uint64_t trim_recovery = 0;
     double weighted_score = 0.0;
     bool has_weighted_score = false;
+    // What the strategy can observe. The reports label internal_waste, external_fragmentation
+    // and the reserved and retained bytes "unsupported" where it cannot.
+    bool internal_observable = true, external_observable = true, backing_observable = true;
 };
 
 /// A weighted ranking dimension. Weights are caller-configured; there is never

@@ -22,8 +22,9 @@ public:
     SegregatedAllocator(std::size_t superblock_size = 128u * 1024, std::size_t max_bytes = size_t(-1),
                         std::string name = "segregated_fit", std::uint64_t field_id = 0)
         : AllocatorBase(field_id, std::move(name), AllocatorKind::SegregatedFit),
-          // Zero means the default. Blocks lie at multiples of 16.
-          superblock_size_(align_up(superblock_size ? superblock_size : 128u * 1024, 16)),
+          // Zero means the default, and more than the lab allows means all of that. Blocks
+          // lie at multiples of 16.
+          superblock_size_(align_up(static_cast<std::size_t>(std::min<std::uint64_t>(superblock_size ? superblock_size : 128u * 1024, bounds_.max_total_reserved_bytes)), 16)),
           bins_(static_cast<std::size_t>(log2_ceil(superblock_size_)) + 1) {
         set_limit(max_bytes);
         AllocatorCapabilities c;

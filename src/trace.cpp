@@ -372,6 +372,7 @@ Error validate_trace(const Trace& trace) {
     for (const TraceEntry& e : trace.entries) {
         if (static_cast<std::uint64_t>(e.op) > kLastOperation) return malformed("malformed op value");
         if (static_cast<std::uint64_t>(e.domain) > kLastDomain) return malformed("malformed domain value");
+        if (e.has_status && !known_error_code(e.error_code)) return malformed("malformed error code");
         const bool allocates = e.op == TraceOperationType::Allocate || e.op == TraceOperationType::Reallocate;
         if (e.id == 0 && (allocates || e.op == TraceOperationType::Free)) return malformed("allocation id 0 is reserved");
         if (allocates) {

@@ -22,6 +22,13 @@ struct Text : std::ostringstream {
     Text() { imbue(std::locale::classic()); precision(10); }
 };
 
+// A value, or a label where the strategy cannot observe it: never a 0 that was not measured.
+template <typename T>
+struct Metric { bool observable; T value; const char* label = "unsupported"; };
+template <typename T>
+std::ostream& operator<<(std::ostream& os, const Metric<T>& m) { return m.observable ? os << m.value : os << m.label; }
+constexpr const char* kJsonLabel = "\"unsupported\"";
+
 std::string json_text(const std::string& s) { std::string out; detail::append_json(out, s); return out; }
 
 std::string csv_text(const std::string& s) {
@@ -57,6 +64,9 @@ ComparisonReport build_comparison(const std::vector<ExperimentResult>& results) 
         e.retained_bytes = r.reuse.backing_retained_after_workload;
         e.trim_recovery = r.reuse.trim_recovery_bytes;
         e.growth_events = r.growth_events;
+        e.internal_observable = r.fragmentation.internal_observable;
+        e.external_observable = r.fragmentation.external_observable;
+        e.backing_observable = r.fragmentation.backing_observable;
         report.entries.push_back(e);
     }
     return report;
@@ -98,7 +108,7 @@ void apply_weighted_score(ComparisonReport& report) {
     add("p99", false, [](const ComparisonEntry& e) { return e.alloc_p99; });
     add("latency", false, [](const ComparisonEntry& e) { return e.alloc_mean_ns; });
     add("memory_overhead", false, [](const ComparisonEntry& e) { return static_cast<double>(e.peak_reserved); });
-    add("fragmentation", true, [](const ComparisonEntry& e) { return 1.0 - std::clamp(e.external_fragmentation, 0.0, 1.0); });
+    add("fragmentation", true, [](const ComparisonEntry& e) { return e.external_observable ? 1.0 - std::clamp(e.external_fragmentation, 0.0, 1.0) : 0.0; });
     add("failure_resilience", true, [](const ComparisonEntry& e) { return e.success_rate; });
 }
 
@@ -114,8 +124,8 @@ std::string report_to_text(const ComparisonReport& report) {
        << std::setw(10) << "free_ns"
        << std::setw(7)  << "succ%"
        << std::setw(12) << "pk_resv"
-       << std::setw(8)  << "waste%"
-       << std::setw(7)  << "extFrag";
+       << std::setw(12) << "waste%"
+       << std::setw(12) << "extFrag";
     if (report.has_weighted_score) os << std::setw(10) << "score";
     os << "\n";
     for (const auto& e : report.entries) {
@@ -126,9 +136,9 @@ std::string report_to_text(const ComparisonReport& report) {
            << std::setw(9)  << e.alloc_p99
            << std::setw(10) << e.free_mean_ns
            << std::setw(7)  << std::setprecision(0) << (e.success_rate * 100.0)
-           << std::setw(12) << e.peak_reserved
-           << std::setw(8)  << std::setprecision(1) << (e.internal_waste * 100.0)
-           << std::setw(7)  << std::setprecision(3) << e.external_fragmentation;
+           << std::setw(12) << Metric<std::uint64_t>{ e.backing_observable, e.peak_reserved }
+           << std::setw(12) << std::setprecision(1) << Metric<double>{ e.internal_observable, e.internal_waste * 100.0 }
+           << std::setw(12) << std::setprecision(3) << Metric<double>{ e.external_observable, e.external_fragmentation };
         if (report.has_weighted_score) os << std::setw(10) << std::setprecision(3) << e.weighted_score;
         os << "\n";
     }
@@ -150,11 +160,11 @@ std::string report_to_json(const ComparisonReport& report) {
            << ", \"success\": " << e.success << ", \"failure\": " << e.failure
            << ", \"success_rate\": " << e.success_rate
            << ", \"peak_live_bytes\": " << e.peak_live_bytes
-           << ", \"peak_reserved\": " << e.peak_reserved
-           << ", \"internal_waste\": " << e.internal_waste
-           << ", \"external_fragmentation\": " << e.external_fragmentation
+           << ", \"peak_reserved\": " << Metric<std::uint64_t>{ e.backing_observable, e.peak_reserved, kJsonLabel }
+           << ", \"internal_waste\": " << Metric<double>{ e.internal_observable, e.internal_waste, kJsonLabel }
+           << ", \"external_fragmentation\": " << Metric<double>{ e.external_observable, e.external_fragmentation, kJsonLabel }
            << ", \"reuse_rate\": " << e.reuse_rate
-           << ", \"retained_bytes\": " << e.retained_bytes
+           << ", \"retained_bytes\": " << Metric<std::uint64_t>{ e.backing_observable, e.retained_bytes, kJsonLabel }
            << ", \"growth_events\": " << e.growth_events
            << ", \"trim_recovery\": " << e.trim_recovery;
         if (e.has_weighted_score) os << ", \"score\": " << e.weighted_score;
@@ -173,8 +183,10 @@ std::string report_to_csv(const ComparisonReport& report) {
         os << csv_text(e.name) << "," << static_cast<int>(e.kind) << "," << e.ops_per_sec
            << "," << e.alloc_mean_ns << "," << e.alloc_p95 << "," << e.alloc_p99
            << "," << e.free_mean_ns << "," << e.realloc_mean_ns << "," << e.success_rate
-           << "," << e.peak_live_bytes << "," << e.peak_reserved << "," << e.internal_waste
-           << "," << e.external_fragmentation << "," << e.reuse_rate << "," << e.retained_bytes
+           << "," << e.peak_live_bytes << "," << Metric<std::uint64_t>{ e.backing_observable, e.peak_reserved }
+           << "," << Metric<double>{ e.internal_observable, e.internal_waste }
+           << "," << Metric<double>{ e.external_observable, e.external_fragmentation } << "," << e.reuse_rate
+           << "," << Metric<std::uint64_t>{ e.backing_observable, e.retained_bytes }
            << "," << e.trim_recovery << "," << e.growth_events;
         if (report.has_weighted_score) os << "," << e.weighted_score;
         os << "\n";
@@ -183,6 +195,7 @@ std::string report_to_csv(const ComparisonReport& report) {
 }
 
 std::string result_to_text(const ExperimentResult& r) {
+    const FragmentationMetrics& f = r.fragmentation;
     Text os;
     os << "Allocator: " << r.allocator_name << " (id " << r.allocator_id << ")\n";
     os << "  ops=" << r.operations << " success=" << r.success_count << " failure=" << r.failure_count << " skipped=" << r.skipped_count << " seed=" << r.seed << "\n";
@@ -192,14 +205,15 @@ std::string result_to_text(const ExperimentResult& r) {
     os << "  free  latency ns: mean=" << r.free_latency.mean << " p95=" << r.free_latency.p95 << " p99=" << r.free_latency.p99 << "\n";
     os << "  realloc latency ns: mean=" << r.realloc_latency.mean << " p95=" << r.realloc_latency.p95 << " p99=" << r.realloc_latency.p99 << "\n";
     os << "  throughput: " << r.throughput.ops_per_sec() << " ops/s, " << r.throughput.allocs_per_sec() << " alloc/s\n";
-    os << "  live: count=" << r.live.live_count << " bytes=" << r.live.live_bytes << " peak=" << r.live.peak_live_bytes << " reserved=" << r.live.reserved << "\n";
-    os << "  internal_waste=" << r.accounting.internal_waste << " external_frag=" << r.fragmentation.external_fragmentation << "\n";
-    os << "  reuse_rate=" << r.reuse.reuse_rate() << " retained=" << r.reuse.backing_retained_after_workload << "\n";
+    os << "  live: count=" << r.live.live_count << " bytes=" << r.live.live_bytes << " peak=" << r.live.peak_live_bytes << " reserved=" << Metric<std::uint64_t>{ f.backing_observable, r.live.reserved } << "\n";
+    os << "  internal_waste=" << Metric<std::uint64_t>{ f.internal_observable, r.accounting.internal_waste } << " external_frag=" << Metric<double>{ f.external_observable, f.external_fragmentation } << "\n";
+    os << "  reuse_rate=" << r.reuse.reuse_rate() << " retained=" << Metric<std::uint64_t>{ f.backing_observable, r.reuse.backing_retained_after_workload } << "\n";
     os << "  elapsed=" << r.elapsed_ns << " ns\n";
     return os.str();
 }
 
 std::string result_to_json(const ExperimentResult& r) {
+    const FragmentationMetrics& f = r.fragmentation;
     Text os;
     os << "{ \"allocator\": " << json_text(r.allocator_name) << ", \"error\": " << json_text(r.error.message) << ", \"ops\": " << r.operations
        << ", \"success\": " << r.success_count << ", \"failure\": " << r.failure_count
@@ -207,9 +221,9 @@ std::string result_to_json(const ExperimentResult& r) {
        << ", \"alloc_mean_ns\": " << r.alloc_latency.mean << ", \"alloc_p99\": " << r.alloc_latency.p99
        << ", \"free_mean_ns\": " << r.free_latency.mean << ", \"realloc_mean_ns\": " << r.realloc_latency.mean
        << ", \"ops_per_sec\": " << r.throughput.ops_per_sec()
-       << ", \"peak_live_bytes\": " << r.live.peak_live_bytes << ", \"peak_reserved\": " << r.live.peak_reserved
-       << ", \"internal_waste\": " << r.accounting.internal_waste
-       << ", \"external_frag\": " << r.fragmentation.external_fragmentation
+       << ", \"peak_live_bytes\": " << r.live.peak_live_bytes << ", \"peak_reserved\": " << Metric<std::uint64_t>{ f.backing_observable, r.live.peak_reserved, kJsonLabel }
+       << ", \"internal_waste\": " << Metric<std::uint64_t>{ f.internal_observable, r.accounting.internal_waste, kJsonLabel }
+       << ", \"external_frag\": " << Metric<double>{ f.external_observable, f.external_fragmentation, kJsonLabel }
        << ", \"reuse_rate\": " << r.reuse.reuse_rate() << " }\n";
     return os.str();
 }
@@ -219,13 +233,15 @@ std::string result_to_csv_header() {
 }
 
 std::string result_to_csv_row(const ExperimentResult& r) {
+    const FragmentationMetrics& f = r.fragmentation;
     Text os;
     os << csv_text(r.allocator_name) << "," << r.operations << "," << r.success_count << "," << r.failure_count
        << "," << r.throughput.ops_per_sec() << "," << r.alloc_latency.mean << "," << r.alloc_latency.p95
        << "," << r.alloc_latency.p99 << "," << r.free_latency.mean << "," << r.realloc_latency.mean
-       << "," << r.live.peak_live_bytes << "," << r.live.peak_reserved << "," << r.accounting.internal_waste
-       << "," << r.fragmentation.external_fragmentation << "," << r.reuse.reuse_rate()
-       << "," << r.reuse.backing_retained_after_workload << "," << r.elapsed_ns << "\n";
+       << "," << r.live.peak_live_bytes << "," << Metric<std::uint64_t>{ f.backing_observable, r.live.peak_reserved }
+       << "," << Metric<std::uint64_t>{ f.internal_observable, r.accounting.internal_waste }
+       << "," << Metric<double>{ f.external_observable, f.external_fragmentation } << "," << r.reuse.reuse_rate()
+       << "," << Metric<std::uint64_t>{ f.backing_observable, r.reuse.backing_retained_after_workload } << "," << r.elapsed_ns << "\n";
     return os.str();
 }
 

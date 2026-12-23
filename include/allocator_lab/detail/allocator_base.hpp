@@ -72,7 +72,8 @@ public:
         if (it == live_.end()) return make_error(ErrorCode::invalid_handle, "query of unknown handle");
         const Live& b = it->second;
         out.id = handle; out.size = b.size; out.granted_size = b.size; out.alignment = b.alignment;
-        out.domain = caps_.domains.empty() ? b.domain : caps_.domains.front();
+        // Host stands for the strategy's own domain; any other one was asked for and served.
+        out.domain = b.domain != MemoryDomain::Host || caps_.domains.empty() ? b.domain : caps_.domains.front();
         out.address = b.address; out.live = true; out.tag = b.tag;
         return Error{};
     }

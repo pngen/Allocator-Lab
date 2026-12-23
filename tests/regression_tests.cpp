@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 
 using namespace allocator_lab;
@@ -116,6 +117,23 @@ TEST(regression_superblock_sizes_need_not_be_powers_of_two) {
             a->shutdown();
         }
     }
+}
+
+TEST(regression_a_superblock_may_be_as_large_as_the_limit) {
+    FreeListAllocator list(SIZE_MAX, 1u << 20);
+    SegregatedAllocator bins(SIZE_MAX, 1u << 20);
+    for (AllocatorStrategy* a : { static_cast<AllocatorStrategy*>(&list), static_cast<AllocatorStrategy*>(&bins) }) {
+        REQUIRE(a->allocate(bytes(64)).error.ok());
+        REQUIRE_EQ(a->statistics().live.reserved, 1u << 20);
+    }
+}
+
+TEST(regression_a_query_names_the_domain_that_was_asked_for) {
+    AlignedAllocator aligned;
+    AllocationRequest r = bytes(64, 256); r.domain = MemoryDomain::Aligned;
+    AllocationInfo info;
+    REQUIRE(aligned.query(aligned.allocate(r).id, info).ok());
+    REQUIRE(info.domain == MemoryDomain::Aligned);
 }
 
 TEST(regression_size_classes_are_used_in_order_and_to_the_limit) {
@@ -303,6 +321,81 @@ TEST(regression_a_single_thread_strategy_is_not_shared) {
     one.shutdown();
 }
 
+namespace {
+// Damages the first block it handed out whenever it hands out another one.
+class Careless : public SystemAllocator {
+public:
+    AllocationResult allocate(const AllocationRequest& r) override {
+        AllocationResult a = SystemAllocator::allocate(r);
+        if (first_) first_[0] ^= 0xFF;
+        else first_ = static_cast<unsigned char*>(a.address);
+        return a;
+    }
+private:
+    unsigned char* first_ = nullptr;
+};
+} // namespace
+
+TEST(regression_a_damaged_payload_is_found_without_a_free) {
+    ExperimentConfig c; c.verify_payload = true;
+    const auto damaged = [&](std::vector<TraceEntry> entries) {
+        Careless careless;
+        const ExperimentResult r = run_replay(careless, trace_of(std::move(entries)), c, BuildProvenance{});
+        REQUIRE_EQ(r.failure_count, r.payload_errors);
+        return r.payload_errors;
+    };
+    REQUIRE_EQ(damaged({ entry(kAlloc, 1), entry(kAlloc, 2), entry(kFree, 1) }), 1u);
+    REQUIRE_EQ(damaged({ entry(kAlloc, 1), entry(kAlloc, 2) }), 1u);
+    REQUIRE_EQ(damaged({ entry(kAlloc, 1), entry(kAlloc, 2), entry(TraceOperationType::Reset, 0) }), 1u);
+}
+
+TEST(regression_a_payload_is_damaged_once) {
+    // Both checks of the reallocation see the same damage.
+    Careless careless;
+    ExperimentConfig c; c.verify_payload = true;
+    const Trace t = trace_of({ entry(kAlloc, 1), entry(kAlloc, 2), entry(TraceOperationType::Reallocate, 1, 128), entry(kFree, 1), entry(kFree, 2) });
+    REQUIRE_EQ(run_replay(careless, t, c, BuildProvenance{}).payload_errors, 1u);
+}
+
+TEST(regression_a_capture_holds_only_its_own_outcomes) {
+    Trace first, second;
+    ExperimentConfig c;
+    SystemAllocator system;
+    c.capture = &first;
+    (void)run_replay(system, trace_of({ entry(kAlloc, 1), entry(kFree, 1) }), c, BuildProvenance{});
+    REQUIRE(first.entries[1].has_status);
+    ArenaAllocator arena;   // frees nothing: the free is skipped
+    c.capture = &second;
+    REQUIRE_EQ(run_replay(arena, first, c, BuildProvenance{}).skipped_count, 1u);
+    REQUIRE(second.entries[0].has_status);
+    REQUIRE(!second.entries[1].has_status);
+}
+
+namespace {
+class Throwing : public SystemAllocator {
+public:
+    AllocationResult allocate(const AllocationRequest&) override { throw std::runtime_error("no answer"); }
+};
+} // namespace
+
+TEST(regression_a_capture_holds_the_failure_of_a_strategy_that_throws) {
+    Throwing throwing;
+    Trace captured;
+    ExperimentConfig c; c.capture = &captured;
+    REQUIRE_EQ(run_replay(throwing, trace_of({ entry(kAlloc, 1), entry(kFree, 1) }), c, BuildProvenance{}).failure_count, 1u);
+    REQUIRE(captured.entries[0].has_status && !captured.entries[0].status_success);
+    REQUIRE_EQ(captured.entries[0].error_code, static_cast<std::uint16_t>(ErrorCode::operation_failed));
+    REQUIRE(!captured.entries[1].has_status);   // nothing to free: skipped
+}
+
+TEST(regression_a_snapshot_counts_the_operations_of_all_passes) {
+    SystemAllocator system;
+    ExperimentConfig c; c.iterations = 2; c.snapshot_interval = 1;
+    const ExperimentResult r = run_replay(system, trace_of({ entry(kAlloc, 1), entry(kFree, 1) }), c, BuildProvenance{});
+    REQUIRE_EQ(r.snapshots.size(), 4u);
+    REQUIRE_EQ(r.snapshots.back().step, 4u);
+}
+
 TEST(regression_a_trace_value_is_read_as_a_whole) {
     std::vector<std::uint8_t> b = trace_to_binary(trace_of({ entry(kAlloc, 1) }));
     b[b.size() - 68 + 18] = 1;   // the operation 0 becomes 65536
@@ -323,6 +416,14 @@ TEST(regression_what_is_written_can_be_read) {
     REQUIRE(!save_trace_json(trace_of({ entry(kFree, 5) }), "t.json").ok());   // could not be loaded again
     REQUIRE(load_trace_json("t.json", out).ok());
     REQUIRE_EQ(out.entry_count(), 3u);
+}
+
+TEST(regression_a_trace_with_an_unknown_error_code_is_not_saved) {
+    Folder folder;
+    Trace t = trace_of({ entry(kAlloc, 1) });
+    t.entries[0].has_status = true; t.entries[0].error_code = 999;
+    REQUIRE(!save_trace_json(t, "t.json").ok());
+    REQUIRE(!save_trace_binary(t, "t.bin").ok());
 }
 
 TEST(regression_a_workload_does_what_it_is_told) {
@@ -363,6 +464,30 @@ TEST(regression_weights_compare_like_with_like) {
     const std::string json = report_to_json(report);
     REQUIRE(json.find("a \\\"quoted\\\"") != std::string::npos);
     REQUIRE(json.find("\"score\"") != std::string::npos);
+}
+
+TEST(regression_what_was_not_observed_is_no_result) {
+    // `system` sees neither its free spans nor its backing; the free list has holes.
+    std::vector<TraceEntry> entries;
+    for (AllocationId id = 1; id <= 64; ++id) entries.push_back(entry(kAlloc, id, 4096));
+    for (AllocationId id = 1; id <= 64; id += 2) entries.push_back(entry(kFree, id));
+    const Trace t = trace_of(std::move(entries));
+    SystemAllocator system; FreeListAllocator list;
+    const std::vector<ExperimentResult> results = { run_replay(system, t, ExperimentConfig{}, BuildProvenance{}), run_replay(list, t, ExperimentConfig{}, BuildProvenance{}) };
+    ComparisonReport report = build_comparison(results);
+    report.weights = { { "fragmentation", 1.0 } };
+    apply_weighted_score(report);
+    REQUIRE(report.entries[1].external_fragmentation > 0.0);
+    REQUIRE(report.entries[1].weighted_score > report.entries[0].weighted_score);
+    const std::string json = report_to_json(report), one = result_to_json(results[0]);
+    REQUIRE(json.find("\"external_fragmentation\": \"unsupported\"") != std::string::npos);
+    REQUIRE(json.find("\"external_fragmentation\": 0") != std::string::npos);
+    REQUIRE(one.find("\"external_frag\": \"unsupported\"") != std::string::npos);
+    REQUIRE(report_to_text(report).find("unsupported") != std::string::npos);
+    REQUIRE(report_to_csv(report).find("unsupported") != std::string::npos);
+    REQUIRE(result_to_text(results[0]).find("external_frag=unsupported") != std::string::npos);
+    REQUIRE(result_to_csv_row(results[0]).find("unsupported") != std::string::npos);
+    REQUIRE(result_to_csv_row(results[1]).find("unsupported") == std::string::npos);
 }
 
 #if defined(_WIN32)
